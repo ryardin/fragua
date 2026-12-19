@@ -1,0 +1,12 @@
+schema_version: 1
+request: Nos quedamos sin productos y nadie se entera. Queremos un aviso.
+script:
+  - matches: [quién, a quién]
+    answer: A la encargada de compras.
+  - matches: [cuándo, mínimo, umbral]
+    answer: Cuando un producto baja de su mínimo, que es distinto para cada uno.
+  - matches: [canal, mail, cómo se avisa]
+    answer: Por mail, una vez por día a la mañana, todo junto.
+reference_scope:
+  - { id: M1, text: Definir un mínimo por producto, matches: [mínimo por producto, mínimo] }
+  - { id: M2, text: Mandar un mail diario con los faltantes, matches: [mail diario, mail] }

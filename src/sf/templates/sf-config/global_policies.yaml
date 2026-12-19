@@ -1,0 +1,23 @@
+schema_version: 1
+
+# Límites iniciales en USD, para ajustar. `day` es por repo.
+# `period`: total (toda la vida del issue o la instancia), daily o monthly.
+budget:
+  timezone: UTC # zona que define la medianoche de los límites diarios (ej. America/Montevideo)
+  warn_ratio: 0.8
+  issue: { limit_usd: 5, period: total }
+  day: { limit_usd: 20 }
+  repo: { limit_usd: 200, period: monthly }
+  instance: { limit_usd: 200, period: monthly }
+  global: { limit_usd: 300, period: monthly }
+
+evals:
+  repeat: 3
+  # Cuánto puede empeorar la mediana de cada KPI, en valor absoluto.
+  margins:
+    golden_resolution_rate: 0.05
+    intake_rounds: 0.5
+    intake_scope_equivalence: 0.05
+    intake_unsupported_claims: 0
+    reviewer_detection_rate: 0.05
+    reviewer_false_positive_rate: 0.05

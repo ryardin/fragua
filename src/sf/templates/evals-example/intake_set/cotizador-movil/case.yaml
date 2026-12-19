@@ -1,0 +1,14 @@
+schema_version: 1
+request: Necesitamos que los vendedores puedan cotizar desde el celular.
+script:
+  - matches: [quién, usuarios, vendedores]
+    answer: Los 12 vendedores que visitan clientes.
+  - matches: [sin conexión, internet, señal]
+    answer: Muchas veces están en depósitos sin señal; tiene que andar igual.
+  - matches: [hoy, actualmente]
+    answer: Anotan en papel y cargan la cotización en la oficina a la noche.
+  - matches: [afuera, primera versión, imprescindible]
+    answer: Cobrar desde el celular queda para más adelante.
+reference_scope:
+  - { id: M1, text: Crear una cotización desde el celular, matches: [cotización, cotizar] }
+  - { id: M2, text: Funcionar sin conexión, matches: [sin conexión, offline] }

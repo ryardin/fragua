@@ -1,0 +1,12 @@
+schema_version: 1
+request: Quiero un dashboard con todo.
+script:
+  - matches: [decisión, para qué, lograr]
+    answer: Decidir cada lunes qué productos reponer.
+  - matches: [datos, métrica, números]
+    answer: Unidades vendidas por producto en la última semana.
+  - matches: [formato, exportar, excel]
+    answer: Me sirve un Excel; no hace falta una pantalla.
+reference_scope:
+  - { id: M1, text: Ventas semanales por producto, matches: [por producto] }
+  - { id: M2, text: Exportar a Excel, matches: [excel] }

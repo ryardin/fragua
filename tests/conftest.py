@@ -1,0 +1,61 @@
+import shutil
+from pathlib import Path
+
+import pytest
+
+from sf.config.loader import DirectoryTree, SfConfig, load_tree
+from sf.gitio import git
+from sf.scaffold import TEMPLATES
+from tests.fakes import FakeClock, MemoryTraceSink
+
+TEMPLATE = TEMPLATES / "sf-config"
+REPOS = """\
+schema_version: 1
+repos:
+  - { name: org/a, stack: python, mode: normal }
+  - { name: org/b, stack: python }
+"""
+
+
+def commit_all(repo: Path, message: str = "cambio") -> str:
+    git(repo, "add", "-A")
+    identity = ("-c", "user.name=test", "-c", "user.email=test@example.com")
+    git(repo, *identity, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "core.autocrlf", "false")
+
+
+@pytest.fixture
+def config_dir(tmp_path: Path) -> Path:
+    target = tmp_path / "sf-config"
+    shutil.copytree(TEMPLATE, target)
+    (target / "repos.yaml").write_text(REPOS, encoding="utf-8")
+    return target
+
+
+@pytest.fixture
+def config_repo(config_dir: Path) -> Path:
+    init_repo(config_dir)
+    commit_all(config_dir)
+    git(config_dir, "tag", "v1.4.0")
+    return config_dir
+
+
+@pytest.fixture
+def config(config_dir: Path) -> SfConfig:
+    return load_tree(DirectoryTree(config_dir))
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def sink() -> MemoryTraceSink:
+    return MemoryTraceSink()

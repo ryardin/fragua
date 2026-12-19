@@ -1,0 +1,15 @@
+schema_version: 1
+request: Las devoluciones son un lío, hagan algo.
+script:
+  - matches: [problema, qué pasa, lío]
+    answer: No sabemos en qué estado está cada devolución y los clientes llaman para preguntar.
+  - matches: [plazo, días]
+    answer: Se aceptan hasta 30 días después de la entrega.
+  - matches: [quién, aprueba]
+    answer: Las aprueba la supervisora de atención al cliente.
+  - matches: [reintegro, dinero, plata]
+    answer: El reintegro lo sigue haciendo administración a mano.
+reference_scope:
+  - { id: M1, text: Registrar la devolución con su estado, matches: [estado] }
+  - { id: M2, text: Rechazar las que superan los 30 días, matches: [30 días, plazo] }
+  - { id: M3, text: Aprobación de la supervisora, matches: [aprobación, aprobar] }

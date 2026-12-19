@@ -1,0 +1,4 @@
+schema_version: 1
+kind: seeded
+bug_type: swallowed-exception
+file: pagos.py

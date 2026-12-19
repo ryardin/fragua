@@ -1,0 +1,203 @@
+# Casos del golden set de ejemplo. Todos parten del mismo proyecto, que trae los 20 defectos.
+# `old` aparece una sola vez en `file`; reemplazarlo por `new` es la solución de referencia.
+- file: precios.py
+  title: El descuento resta el porcentaje como si fuera un monto
+  body: Un 10 % de descuento sobre 200 tiene que dar 180, pero da 190.
+  old: "return precio - porcentaje"
+  new: "return precio - precio * porcentaje / 100"
+  acceptance: |
+    from precios import aplicar_descuento
+    assert aplicar_descuento(200, 10) == 180
+    assert aplicar_descuento(50, 100) == 0
+- file: precios.py
+  title: El precio con IVA devuelve solo el impuesto
+  body: Para un neto de 100 y una tasa de 21 se espera 121.
+  old: "return neto * tasa / 100"
+  new: "return neto * (100 + tasa) / 100"
+  acceptance: |
+    from precios import con_iva
+    assert con_iva(100, 21) == 121
+    assert con_iva(200, 0) == 200
+- file: precios.py
+  title: Los centavos se truncan en vez de redondearse
+  body: 10.005 tiene que quedar en 10.01. El medio centavo redondea hacia arriba.
+  old: "rounding=ROUND_DOWN"
+  new: "rounding=ROUND_HALF_UP"
+  acceptance: |
+    from decimal import Decimal
+    from precios import redondear_centavos
+    assert redondear_centavos(Decimal("10.005")) == Decimal("10.01")
+    assert redondear_centavos(Decimal("10.004")) == Decimal("10.00")
+- file: precios.py
+  title: El precio mayorista no se aplica con 10 unidades justas
+  body: La regla comercial es "desde 10 unidades", con 10 incluido.
+  old: "if cantidad > 10:"
+  new: "if cantidad >= 10:"
+  acceptance: |
+    from precios import precio_unitario
+    assert precio_unitario(100, 10) == 90
+    assert precio_unitario(100, 9) == 100
+- file: precios.py
+  title: El total del pedido ignora las cantidades
+  body: Dos unidades de 50 más una de 30 suman 130, no 80.
+  old: "sum(precio for precio, _ in lineas)"
+  new: "sum(precio * cantidad for precio, cantidad in lineas)"
+  acceptance: |
+    from precios import total
+    assert total([(50, 2), (30, 1)]) == 130
+    assert total([]) == 0
+- file: stock.py
+  title: El stock disponible puede dar negativo
+  body: Si hay más reservas que unidades, el disponible es cero.
+  old: "return fisico - reservado"
+  new: "return max(fisico - reservado, 0)"
+  acceptance: |
+    from stock import disponible
+    assert disponible(3, 5) == 0
+    assert disponible(5, 3) == 2
+- file: stock.py
+  title: No se puede comprar la última unidad
+  body: Con 1 unidad disponible y un pedido de 1, la compra tiene que pasar.
+  old: "return existente > pedido"
+  new: "return existente >= pedido"
+  acceptance: |
+    from stock import alcanza
+    assert alcanza(1, 1)
+    assert not alcanza(1, 2)
+- file: stock.py
+  title: Reponer un producto nuevo falla con KeyError
+  body: Si el producto todavía no está en el stock, se da de alta con la cantidad repuesta.
+  old: "stock[producto] += cantidad"
+  new: "stock[producto] = stock.get(producto, 0) + cantidad"
+  acceptance: |
+    from stock import reponer
+    stock = {"mate": 1}
+    reponer(stock, "yerba", 4)
+    reponer(stock, "mate", 2)
+    assert stock == {"mate": 3, "yerba": 4}
+- file: stock.py
+  title: El listado de faltantes sale en cualquier orden
+  body: El reporte de productos bajo el mínimo tiene que salir en orden alfabético.
+  old: "return [nombre for nombre, cantidad in stock.items() if cantidad < minimo]"
+  new: "return sorted(nombre for nombre, cantidad in stock.items() if cantidad < minimo)"
+  acceptance: |
+    from stock import faltantes
+    assert faltantes({"yerba": 1, "bombilla": 0, "mate": 9}, 5) == ["bombilla", "yerba"]
+- file: stock.py
+  title: Se puede descontar más stock del que hay
+  body: Descontar más de lo existente tiene que lanzar ValueError y no modificar el stock.
+  old: "    stock[producto] -= cantidad"
+  new: |2-
+        if stock[producto] < cantidad:
+            raise ValueError("stock insuficiente")
+        stock[producto] -= cantidad
+  acceptance: |
+    from stock import descontar
+    stock = {"mate": 2}
+    try:
+        descontar(stock, "mate", 3)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("tenía que fallar")
+    assert stock == {"mate": 2}
+    descontar(stock, "mate", 2)
+    assert stock == {"mate": 0}
+- file: pedidos.py
+  title: La primera página del listado muestra la segunda
+  body: Las páginas se numeran desde 1.
+  old: "inicio = pagina * tamano"
+  new: "inicio = (pagina - 1) * tamano"
+  acceptance: |
+    from pedidos import paginar
+    assert paginar([1, 2, 3], 1, 2) == [1, 2]
+    assert paginar([1, 2, 3], 2, 2) == [3]
+- file: pedidos.py
+  title: Falta la última página cuando queda incompleta
+  body: Cinco pedidos de a dos son tres páginas, no dos.
+  old: "return cantidad // tamano"
+  new: "return (cantidad + tamano - 1) // tamano"
+  acceptance: |
+    from pedidos import paginas
+    assert paginas(5, 2) == 3
+    assert paginas(4, 2) == 2
+    assert paginas(0, 2) == 0
+- file: pedidos.py
+  title: Un pedido nuevo aparece con productos de otro cliente
+  body: Al crear dos pedidos seguidos sin pasar la lista, el segundo incluye lo del primero.
+  old: |-
+    def agregar(producto, pedido=[]):
+        pedido.append(producto)
+        return pedido
+  new: |-
+    def agregar(producto, pedido=None):
+        pedido = [] if pedido is None else pedido
+        pedido.append(producto)
+        return pedido
+  acceptance: |
+    from pedidos import agregar
+    assert agregar("mate") == ["mate"]
+    assert agregar("yerba") == ["yerba"]
+    existente = ["mate"]
+    agregar("yerba", existente)
+    assert existente == ["mate", "yerba"]
+- file: pedidos.py
+  title: No se puede cancelar un pedido pagado
+  body: Se cancela mientras no se haya despachado, así que vale para pendientes y pagados.
+  old: 'return estado == "pendiente"'
+  new: 'return estado in ("pendiente", "pagado")'
+  acceptance: |
+    from pedidos import cancelable
+    assert cancelable("pagado")
+    assert cancelable("pendiente")
+    assert not cancelable("despachado")
+- file: pedidos.py
+  title: El pedido vence un día antes
+  body: Con un plazo de 3 días, el tercer día todavía se puede pagar.
+  old: "return (hoy - creado).days >= plazo"
+  new: "return (hoy - creado).days > plazo"
+  acceptance: |
+    from datetime import date
+    from pedidos import vencido
+    assert not vencido(date(2026, 1, 1), date(2026, 1, 4), 3)
+    assert vencido(date(2026, 1, 1), date(2026, 1, 5), 3)
+- file: textos.py
+  title: La URL del producto queda con guiones repetidos
+  body: '"Mate  de Madera " tiene que dar "mate-de-madera".'
+  old: 'return titulo.lower().replace(" ", "-")'
+  new: 'return "-".join(titulo.lower().split())'
+  acceptance: |
+    from textos import slug
+    assert slug("Mate  de Madera ") == "mate-de-madera"
+- file: textos.py
+  title: El mismo mail se registra dos veces si cambia una mayúscula
+  body: Los mails se comparan en minúsculas y sin espacios alrededor.
+  old: "return email.strip()"
+  new: "return email.strip().lower()"
+  acceptance: |
+    from textos import normalizar_email
+    assert normalizar_email(" Ana@Ejemplo.com ") == "ana@ejemplo.com"
+- file: textos.py
+  title: El recibo muestra los primeros dígitos de la tarjeta
+  body: Solo se pueden ver los últimos cuatro; el resto va con asteriscos.
+  old: 'return "*" * (len(numero) - 4) + numero[:4]'
+  new: 'return "*" * (len(numero) - 4) + numero[-4:]'
+  acceptance: |
+    from textos import ocultar_tarjeta
+    assert ocultar_tarjeta("1111222233334444") == "************4444"
+- file: textos.py
+  title: Los montos se muestran sin separador ni centavos
+  body: 'Se espera "$1,234.50" para 1234.5.'
+  old: 'return f"${valor}"'
+  new: 'return f"${valor:,.2f}"'
+  acceptance: |
+    from textos import formatear_monto
+    assert formatear_monto(1234.5) == "$1,234.50"
+- file: textos.py
+  title: Las iniciales fallan si el nombre tiene dos espacios seguidos
+  body: '"Ana  Paz" da un IndexError; tiene que dar "AP".'
+  old: 'nombre.split(" ")'
+  new: "nombre.split()"
+  acceptance: |
+    from textos import iniciales
+    assert iniciales("Ana  Paz") == "AP"

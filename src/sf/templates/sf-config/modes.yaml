@@ -1,0 +1,6 @@
+schema_version: 1
+
+# Único valor que las instancias leen de la rama viva y no de su tag:
+# mergear `true` en la rama principal detiene toda escritura.
+kill_switch: false
+drill_max_age_days: 31

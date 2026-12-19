@@ -1,0 +1,65 @@
+# Única vía para publicar un tag. Requiere un ruleset de tags que impida crearlos a mano y
+# deje pasar solo a este workflow; sin ese ruleset, el gate se puede esquivar.
+name: publish-tag
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag nuevo (ej. v1.4.0)
+        required: true
+      baseline:
+        description: Tag vigente; vacío solo para el primero
+        required: false
+permissions:
+  contents: write
+concurrency: publish-tag
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.ref_name == github.event.repository.default_branch
+    env:
+      TAG: ${{ inputs.tag }}
+      BASELINE: ${{ inputs.baseline }}
+      AGENTS: ${{ vars.SF_EVAL_AGENTS || 'reference' }}
+      SF_CONFIG_REPO: config
+      SF_EVALS_DIR: evals
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: config, fetch-depth: 0, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.SF_REPO }}
+          ref: ${{ vars.SF_REF }}
+          token: ${{ secrets.SF_READ_TOKEN }}
+          path: sf
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.SF_EVALS_REPO }}
+          token: ${{ secrets.SF_READ_TOKEN }}
+          path: evals
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.14.0" }
+      - name: Validar los nombres de tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -z "$BASELINE" || "$BASELINE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      - name: Correr evals y gate sobre este SHA
+        run: |
+          sf() { uv run --project sf --frozen --no-dev sf "$@"; }
+          sf config validate config
+          sf evals run --config-ref "$GITHUB_SHA" --agents "$AGENTS"
+          if [[ -n "$BASELINE" ]]; then
+            sf evals run --config-ref "$BASELINE" --agents "$AGENTS"
+            sf evals gate --candidate "$GITHUB_SHA" --baseline "$BASELINE"
+          else
+            sf evals gate --candidate "$GITHUB_SHA"
+          fi
+          sf evals check-gate "$GITHUB_SHA"
+      - name: Crear el tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"

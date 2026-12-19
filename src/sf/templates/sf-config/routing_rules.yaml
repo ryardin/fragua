@@ -1,0 +1,17 @@
+schema_version: 1
+
+# EJEMPLO: reemplazar por modelos reales con su precio vigente (USD por millón de tokens).
+models:
+  example-coder:
+    provider: example
+    input_usd_per_mtok: 3
+    output_usd_per_mtok: 15
+  example-reviewer:
+    provider: example
+    input_usd_per_mtok: 5
+    output_usd_per_mtok: 25
+
+# El Reviewer no comparte modelo con el Coder.
+roles:
+  coder: { model: example-coder }
+  reviewer: { model: example-reviewer }
