@@ -1,5 +1,6 @@
 """Contenedor descartable donde corre el código de los repos, aislado de la máquina."""
 
+import hashlib
 import os
 import re
 import subprocess
@@ -7,9 +8,10 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from importlib import resources
 from pathlib import Path
 from typing import IO, Final
 
@@ -17,17 +19,15 @@ from fragua.config.models import Stack
 from fragua.errors import FraguaError
 from fragua.gitio import git
 
-IMAGES: Final = {
-    Stack.PYTHON: "python:3.13-slim"
-    "@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
-    Stack.NODE: "node:24-slim"
-    "@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8",
-}
 LABEL: Final = "fragua.sandbox"
 INSTALL_URL: Final = "https://docs.docker.com/get-started/get-docker/"
 _USER: Final = "1000:1000"
 _CONTROL_TIMEOUT: Final = 60
-_PULL_TIMEOUT: Final = 1800
+_BUILD_TIMEOUT: Final = 1800
+HARDENING: Final = (
+    *("--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"),
+    *("--hostname", "sandbox"),
+)
 # Docker copia al contenedor el proxy configurado en la máquina, que puede incluir una clave.
 _PROXY_VARIABLES: Final = tuple(
     name
@@ -69,7 +69,7 @@ class CommandResult:
         return self.exit_code is None
 
 
-def _docker(*args: str, timeout: float = _CONTROL_TIMEOUT) -> subprocess.CompletedProcess[str]:
+def docker(*args: str, timeout: float = _CONTROL_TIMEOUT) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             ["docker", *args],
@@ -115,7 +115,7 @@ def _wsl_installed() -> bool:
 
 def check_docker() -> int:
     """Comprueba que Docker pueda correr el sandbox. Devuelve cuántos procesadores tiene."""
-    info = _docker("info", "--format", "{{.OSType}} {{.NCPU}}")
+    info = docker("info", "--format", "{{.OSType}} {{.NCPU}}")
     found = re.fullmatch(r"(\w+) (\d+)", info.stdout.strip())
     if info.returncode != 0 or found is None or found[2] == "0":
         wsl = sys.platform != "win32" or _wsl_installed()
@@ -128,14 +128,27 @@ def check_docker() -> int:
     return int(found[2])
 
 
-def has_image(image: str) -> bool:
-    return _docker("image", "inspect", image).returncode == 0
+def ensure_image(stack: Stack, on_build: Callable[[], None] = lambda: None) -> str:
+    """Imagen con las herramientas del stack. La primera vez se construye en la máquina."""
+    folder = resources.files("fragua").joinpath("images", stack.value)
+    digest = hashlib.sha256()
+    for item in sorted(folder.iterdir(), key=lambda item: item.name):
+        digest.update(item.name.encode() + b"\0" + item.read_bytes().replace(b"\r\n", b"\n"))
+    image = f"fragua-{stack}:{digest.hexdigest()[:12]}"
+    if docker("image", "inspect", image).returncode != 0:
+        on_build()
+        with resources.as_file(folder) as context:
+            built = docker("build", "--quiet", "--tag", image, str(context), timeout=_BUILD_TIMEOUT)
+        if built.returncode != 0:
+            raise SandboxError(f"no se pudo armar la imagen {image}: {built.stderr.strip()}")
+    return image
 
 
-def pull_image(image: str) -> None:
-    result = _docker("pull", "--quiet", image, timeout=_PULL_TIMEOUT)
-    if result.returncode != 0:
-        raise SandboxError(f"no se pudo bajar {image}: {result.stderr.strip()}")
+def remove_container(name: str) -> None:
+    result = docker("rm", "--force", "--volumes", name)
+    gone = ("No such container", "already in progress")
+    if result.returncode != 0 and not any(text in result.stderr for text in gone):
+        raise SandboxError(f"no se pudo borrar el contenedor {name}: {result.stderr.strip()}")
 
 
 @dataclass
@@ -164,37 +177,50 @@ class Sandbox:
     name: str
     limits: Limits
 
-    def run(self, command: str, timeout: float) -> CommandResult:
+    def run(
+        self, command: str, timeout: float, environment: Mapping[str, str] | None = None
+    ) -> CommandResult:
         """Corre un comando de shell en la copia del repo. Al volver no queda ningún proceso."""
-        return self._exec(command, timeout, None)
+        return self._exec(command, timeout, None, environment or {})
 
-    def load(self, source: Path, commit: str = "HEAD") -> None:
-        """Copia los archivos de un commit tal como están guardados en git."""
+    def load(self, source: Path, commit: str = "HEAD", paths: tuple[str, ...] = ()) -> None:
+        """Copia los archivos de un commit (o solo `paths`) tal como están guardados en git."""
         info = source / "info"
         info.mkdir(exist_ok=True)
         (info / "attributes").write_text(_RAW_ATTRIBUTES, encoding="utf-8", newline="\n")
         sha = git(source, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
         with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
             archive = Path(folder) / "repo.tar"
-            git(source, "archive", "--format=tar", "-o", str(archive), sha.strip(), timeout=600)
+            options = ("--literal-pathspecs", "archive", "--format=tar", "-o", str(archive))
+            git(source, *options, sha.strip(), "--", *paths, timeout=600)
             with archive.open("rb") as stream:
-                result = self._exec("tar -xf - --no-same-owner", 600, stream)
+                result = self._exec("tar -xf - --no-same-owner", 600, stream, {})
         if result.exit_code != 0:
             raise SandboxError(f"no se pudo copiar el repo al sandbox: {result.output.strip()}")
 
     def close(self) -> None:
         """Destruye el contenedor con todo lo que tenga adentro. Se puede repetir."""
-        result = _docker("rm", "--force", "--volumes", self.name)
-        gone = ("No such container", "already in progress")
-        if result.returncode != 0 and not any(text in result.stderr for text in gone):
-            raise SandboxError(
-                f"no se pudo borrar el contenedor {self.name}: {result.stderr.strip()}"
-            )
+        remove_container(self.name)
 
-    def _exec(self, command: str, timeout: float, stdin: IO[bytes] | None) -> CommandResult:
+    def disconnect(self, network: str) -> None:
+        """Quita la única red del contenedor y comprueba que no quede ninguna."""
+        docker("network", "disconnect", "--force", network, self.name)
+        left = self.run("ls /sys/class/net", 30)
+        if left.exit_code != 0 or left.output.split() != ["lo"]:
+            raise SandboxError(f"el sandbox no quedó aislado de la red: {left.output.strip()}")
+
+    def _exec(
+        self,
+        command: str,
+        timeout: float,
+        stdin: IO[bytes] | None,
+        environment: Mapping[str, str],
+    ) -> CommandResult:
         interactive = ("--interactive",) if stdin else ()
+        variables = [part for item in environment.items() for part in ("--env", "=".join(item))]
+        options = [*interactive, *variables, "--user", _USER]
         process = subprocess.Popen(
-            ["docker", "exec", *interactive, "--user", _USER, self.name, "bash", "-c", command],
+            ["docker", "exec", *options, self.name, "bash", "-c", command],
             stdin=stdin or subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -221,29 +247,29 @@ class Sandbox:
         El proceso principal es de root, así que esta señal no lo alcanza.
         """
         kill = "kill -9 -1 2>/dev/null; exit 0"
-        result = _docker("exec", "--user", _USER, self.name, "sh", "-c", kill)
+        result = docker("exec", "--user", _USER, self.name, "sh", "-c", kill)
         if result.returncode != 0:
             raise SandboxError(f"el sandbox dejó de funcionar: {result.stderr.strip()}")
 
 
 @contextmanager
-def open_sandbox(image: str, limits: Limits | None = None) -> Generator[Sandbox]:
-    """Contenedor nuevo, sin red, credenciales ni carpetas de la máquina. Se destruye al salir."""
+def open_sandbox(
+    image: str, limits: Limits | None = None, network: str = "none"
+) -> Generator[Sandbox]:
+    """Contenedor nuevo, sin credenciales ni carpetas de la máquina. Se destruye al salir."""
     limits = limits or Limits()
     cpus = min(limits.cpus, check_docker())
-    if not has_image(image):
-        pull_image(image)
     sandbox = Sandbox(f"fragua-{uuid.uuid4().hex[:12]}", limits)
     tmpfs = "rw,exec,nosuid,nodev,uid=1000,gid=1000"
     try:
-        started = _docker(
+        started = docker(
             *("run", "--detach", "--rm", "--init", "--pull", "never"),
-            *("--name", sandbox.name, "--label", LABEL, "--hostname", "sandbox"),
-            *("--network", "none", "--read-only", "--cap-drop", "ALL"),
-            *("--security-opt", "no-new-privileges", "--log-driver", "none"),
+            *("--name", sandbox.name, "--label", LABEL, *HARDENING),
+            *("--network", network, "--log-driver", "none"),
             *("--cpus", str(cpus), "--pids-limit", str(limits.processes)),
             *("--memory", f"{limits.memory_mb}m", "--memory-swap", f"{limits.memory_mb}m"),
             *("--tmpfs", f"/work:{tmpfs},size={limits.disk_mb}m"),
+            *("--tmpfs", f"/deps:{tmpfs},size={limits.disk_mb}m"),
             *("--tmpfs", f"/tmp:{tmpfs},size={limits.disk_mb // 4}m"),  # noqa: S108
             *(part for name in _PROXY_VARIABLES for part in ("--env", f"{name}=")),
             *("--env", "HOME=/tmp", "--workdir", "/work", "--user", "0:0"),

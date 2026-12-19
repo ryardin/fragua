@@ -1,11 +1,14 @@
+import os
 import shutil
 from pathlib import Path
 
 import pytest
 
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
+from fragua.config.models import Stack
 from fragua.gitio import git
 from fragua.home import Home, default_home
+from fragua.sandbox import SandboxError, check_docker, ensure_image
 from fragua.scaffold import TEMPLATES
 from tests.fakes import FakeClock, MemoryTraceSink
 
@@ -37,6 +40,18 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Home:
     monkeypatch.setenv("FRAGUA_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("FRAGUA_GITHUB_TOKEN", raising=False)
     return default_home()
+
+
+@pytest.fixture(scope="session")
+def image() -> str:
+    try:
+        check_docker()
+    except SandboxError as exc:
+        # En CI Docker tiene que estar: saltear estos tests ocultaría un sandbox sin probar.
+        if os.environ.get("GITHUB_ACTIONS"):
+            raise
+        pytest.skip(str(exc))
+    return ensure_image(Stack.PYTHON)
 
 
 @pytest.fixture

@@ -4,6 +4,7 @@ import io
 import os
 import re
 import sys
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -44,9 +45,10 @@ from fragua.gitio import git
 from fragua.home import default_home
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
-from fragua.obs.trace import read_traces
-from fragua.sandbox import IMAGES, check_docker, has_image, open_sandbox, pull_image
+from fragua.obs.trace import JsonlTraceSink, RunContext, read_traces
+from fragua.sandbox import Limits, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
+from fragua.workspace import open_workspace
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, help="Fragua")
 config_app = typer.Typer(no_args_is_help=True, help="Configuración versionada")
@@ -125,6 +127,10 @@ def init(
     typer.echo("Los límites de gasto y los modelos son de ejemplo: revisalos antes de usarlos.")
 
 
+def _announce_build() -> None:
+    typer.echo("Armando el sandbox. Solo pasa la primera vez y puede tardar unos minutos…")
+
+
 @app.command("doctor")
 def doctor() -> None:
     """Comprueba que esta máquina tenga lo necesario para correr el código de tus repos."""
@@ -134,10 +140,7 @@ def doctor() -> None:
         typer.echo(f"FALTA Docker: {exc}")
         raise typer.Exit(1) from exc
     typer.echo("OK    Docker")
-    image = IMAGES[Stack.PYTHON]
-    if not has_image(image):
-        typer.echo("Bajando la imagen del sandbox…")
-        pull_image(image)
+    image = ensure_image(Stack.PYTHON, _announce_build)
     with open_sandbox(image) as sandbox:
         result = sandbox.run("ls /sys/class/net", 30)
     if result.exit_code != 0 or result.output.split() != ["lo"]:
@@ -207,6 +210,55 @@ def connect_repo(
     typer.echo(f"  Tests: {entry.test_command}")
     typer.echo(f"  Copia del código: {candidate.path}")
     typer.echo("Para comprobar si tu máquina puede correr sus tests: fragua doctor")
+
+
+@app.command("test")
+def run_repo_tests(
+    *,
+    repo: Annotated[str, typer.Argument(help="owner/repo, ya conectado")],
+    timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef = None,
+    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    state_dir: StateDir,
+) -> None:
+    """Corre los tests de un repo conectado, aislados de tu máquina."""
+    pinned = load_pinned(config_repo, config_ref)
+    entry = pinned.config.repo(parse_repo_name(repo))
+    source = default_home().source_of(entry.name)
+    if entry.test_command is None or not source.is_dir():
+        raise FraguaError(f"falta completar la conexión: ejecutá `fragua connect {entry.name}`")
+    check_docker()
+    for stack in {Stack.PYTHON, entry.stack}:
+        ensure_image(stack, _announce_build)
+    run = RunContext(
+        sink=JsonlTraceSink(state_dir / "traces", instance_id),
+        clock=utc_now,
+        instance_id=instance_id,
+        config_sha=pinned.sha,
+        run_id=f"test-{uuid.uuid4().hex[:12]}",
+        role="tests",
+        repo=entry.name,
+    )
+
+    def on_blocked(destination: str) -> None:
+        run.emit("egress_blocked", {"destination": destination})
+        typer.echo(f"Conexión bloqueada durante la instalación: {destination}")
+
+    commit = git(source, "rev-parse", "HEAD").strip()
+    typer.echo(f"Instalando las dependencias de {entry.name} ({commit[:7]})…")
+    command = entry.test_command
+    limits = Limits(lifetime_seconds=3600 + timeout * 60)
+    with open_workspace(entry.stack, source, commit, command, on_blocked, limits) as sandbox:
+        typer.echo(f"Corriendo `{command}`…")
+        result = sandbox.run(command, timeout * 60)
+    run.emit("tests_finished", {"commit": commit, "exit_code": result.exit_code})
+    typer.echo(result.output.rstrip())
+    if result.timed_out:
+        raise FraguaError(f"los tests superaron el límite de {timeout} minutos")
+    if result.exit_code != 0:
+        raise FraguaError(f"los tests fallaron (código {result.exit_code})")
+    typer.echo("Los tests pasan.")
 
 
 @config_app.command("validate")
