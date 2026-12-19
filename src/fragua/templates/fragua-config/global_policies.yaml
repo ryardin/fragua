@@ -21,3 +21,7 @@ evals:
     intake_unsupported_claims: 0
     reviewer_detection_rate: 0.05
     reviewer_false_positive_rate: 0.05
+
+coder:
+  max_retries: 2 # correcciones después de una verificación fallida
+  max_steps: 60 # llamadas al modelo por pedido

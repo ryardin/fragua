@@ -1,0 +1,146 @@
+"""El Coder: lee el pedido, modifica el código y corrige hasta pasar la verificación."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Final
+
+from fragua.coder.tools import Toolbox, tail
+from fragua.coder.verify import Verification, Verify
+from fragua.config.models import CoderPolicy
+from fragua.errors import FraguaError
+from fragua.llm.messages import Message, ToolResults, UserMessage
+from fragua.llm.router import ModelRouter
+from fragua.llm.untrusted import Untrusted
+from fragua.obs.trace import RunContext
+from fragua.sandbox import CommandResult
+
+SYSTEM: Final = """\
+Sos un programador que resuelve un pedido en un repositorio existente. Trabajás solo: nadie puede \
+contestar preguntas durante la tarea.
+
+Cómo trabajar:
+- Leé el código relacionado antes de cambiarlo y encontrá la causa, no solo el síntoma.
+- Hacé el cambio más chico que resuelva el pedido completo, con el estilo del proyecto.
+- Agregá o ajustá tests que fallarían sin tu cambio, si el proyecto tiene tests.
+- No borres, saltees ni debilites tests para que pasen. Si uno contradice el pedido, cambialo y \
+explicalo al final.
+- Corré los tests relacionados antes de terminar.
+- Evitá dependencias nuevas. Si una es imprescindible, agregala donde el proyecto las declara: se \
+instala recién en la verificación final, no en la copia donde corrés comandos.
+
+Cuando termines, respondé sin usar herramientas, con un resumen breve para quien va a revisar: qué \
+causaba el problema, qué cambiaste y qué no pudiste comprobar. Ahí Fragua corre la verificación. \
+Si el pedido no se puede resolver o le falta información imprescindible, no cambies nada y explicá \
+por qué."""
+
+
+class Status(StrEnum):
+    SOLVED = "resuelto"
+    NO_CHANGES = "sin-cambios"
+    EXHAUSTED = "intentos-agotados"
+    INTERRUPTED = "interrumpido"
+
+
+@dataclass(frozen=True)
+class Task:
+    title: str
+    body: str
+    origin: str
+    """De dónde salió el pedido, como `issue #12`."""
+    test_command: str
+
+
+@dataclass(frozen=True)
+class Attempt:
+    summary: str
+    tree: str
+    verification: Verification
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: Status
+    detail: str
+    """Resumen del Coder, o el motivo por el que no terminó."""
+    diff: str
+    attempts: tuple[Attempt, ...]
+
+
+def _request(task: Task, baseline: CommandResult) -> UserMessage:
+    parts: list[str | Untrusted] = [
+        "Resolvé este pedido:",
+        Untrusted(f"{task.title}\n\n{task.body}".strip(), task.origin),
+        f"Los tests se corren con `{task.test_command}`.",
+    ]
+    if baseline.exit_code != 0:
+        parts += [
+            "Antes de tu cambio ya fallan. Puede ser por este problema o por otra causa, como que "
+            "no hay red. No hace falta que arregles lo ajeno al pedido, pero no sumes fallas:",
+            Untrusted(tail(baseline.output), "tests antes del cambio"),
+        ]
+    return UserMessage(tuple(parts))
+
+
+@dataclass(frozen=True)
+class Coder:
+    router: ModelRouter
+    policy: CoderPolicy
+    check_allowed: Callable[[], None]
+    """Se llama antes de cada paso; si Fragua fue detenida, lanza un error."""
+
+    def solve(
+        self, run: RunContext, task: Task, toolbox: Toolbox, baseline: CommandResult, verify: Verify
+    ) -> Outcome:
+        attempts: list[Attempt] = []
+        try:
+            status, detail = self._work(run, task, toolbox, baseline, verify, attempts)
+        except FraguaError as exc:
+            # Presupuesto, modelo, sandbox o freno: se conserva lo hecho hasta acá.
+            status, detail = Status.INTERRUPTED, str(exc)
+        run.emit("coder_finished", {"status": status.value, "attempts": len(attempts)})
+        if status is Status.EXHAUSTED:
+            run.emit("needs_human_decision", {"attempts": [a.summary[:500] for a in attempts]})
+        return Outcome(status, detail, toolbox.bench.draft.diff(), tuple(attempts))
+
+    def _work(
+        self,
+        run: RunContext,
+        task: Task,
+        toolbox: Toolbox,
+        baseline: CommandResult,
+        verify: Verify,
+        attempts: list[Attempt],
+    ) -> tuple[Status, str]:
+        messages: list[Message] = [_request(task, baseline)]
+        draft = toolbox.bench.draft
+        for _ in range(self.policy.max_steps):
+            self.check_allowed()
+            reply = self.router.call(run, SYSTEM, tuple(messages), toolbox.tools())
+            messages.append(reply)
+            if reply.tool_calls:
+                results = tuple(toolbox.call(run, call) for call in reply.tool_calls)
+                messages.append(ToolResults(results))
+                continue
+            if draft.tree == draft.base:
+                return Status.NO_CHANGES, reply.text
+            self.check_allowed()
+            verification = verify(draft.tree)
+            attempts.append(Attempt(reply.text, draft.tree, verification))
+            run.emit("verification", {"attempt": len(attempts), "result": verification.result})
+            if verification.accepted:
+                return Status.SOLVED, reply.text
+            if len(attempts) > self.policy.max_retries:
+                return Status.EXHAUSTED, f"la verificación falló {len(attempts)} veces"
+            messages.append(
+                UserMessage(
+                    (
+                        "La verificación en un entorno limpio falló. Corregí la causa:",
+                        Untrusted(tail(verification.output), "verificación"),
+                    )
+                )
+            )
+        raise FraguaError(
+            f"el Coder llegó al límite de {self.policy.max_steps} pasos "
+            "(`coder.max_steps` en global_policies.yaml)"
+        )

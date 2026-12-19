@@ -184,11 +184,11 @@ class Sandbox:
         return self._exec(command, timeout, None, environment or {})
 
     def load(self, source: Path, commit: str = "HEAD", paths: tuple[str, ...] = ()) -> None:
-        """Copia los archivos de un commit (o solo `paths`) tal como están guardados en git."""
+        """Copia un commit o árbol (o solo `paths`) tal como está guardado en git."""
         info = source / "info"
         info.mkdir(exist_ok=True)
         (info / "attributes").write_text(_RAW_ATTRIBUTES, encoding="utf-8", newline="\n")
-        sha = git(source, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
+        sha = git(source, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{tree}}")
         with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
             archive = Path(folder) / "repo.tar"
             options = ("--literal-pathspecs", "archive", "--format=tar", "-o", str(archive))
