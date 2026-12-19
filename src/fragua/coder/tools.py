@@ -190,6 +190,11 @@ _TOOLS: Final[
 }
 
 
+def _target(call: ToolCall) -> str:
+    names = ("ruta", "comando", "expresion", "patron")
+    return next((str(call.arguments[name]) for name in names if name in call.arguments), "")
+
+
 @dataclass(frozen=True)
 class Toolbox:
     bench: Workbench
@@ -213,10 +218,10 @@ class Toolbox:
             output, failed = str(exc), True
         else:
             failed = False
-        run.emit("tool_call", {"tool": call.name, "failed": failed})
+        run.emit("tool_call", {"tool": call.name, "target": _target(call)[:200], "failed": failed})
         return self._result(call, output, failed)
 
     @staticmethod
     def _result(call: ToolCall, output: str, failed: bool) -> ToolResult:
-        target = call.arguments.get("ruta") or call.arguments.get("comando") or ""
-        return ToolResult(call.id, Untrusted(output, f"{call.name} {target}".strip()), failed)
+        origin = f"{call.name} {_target(call)}".strip()
+        return ToolResult(call.id, Untrusted(output, origin), failed)

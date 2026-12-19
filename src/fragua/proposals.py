@@ -1,0 +1,109 @@
+"""Informe de una propuesta y su guardado en la carpeta del usuario."""
+
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+from fragua.coder.agent import Attempt, Outcome, Status
+from fragua.coder.verify import Verification, failures
+from fragua.github import Issue
+from fragua.obs.redact import redact_text
+
+_LOG_LINES = 40
+
+
+@dataclass(frozen=True)
+class Proposal:
+    repo: str
+    issue: Issue
+    commit: str
+    outcome: Outcome
+    cost_usd: Decimal
+    seconds: float
+    notices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SavedProposal:
+    report: Path
+    diff: Path | None
+
+
+def printable(text: str) -> str:
+    """Sin secuencias de control: un texto ajeno podría alterar lo que muestra la terminal."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "", text)
+
+
+def _quote(text: str) -> str:
+    return "\n".join(f"> {line}".rstrip() for line in text.strip().splitlines())
+
+
+def _tests(outcome: Outcome) -> str:
+    if outcome.status is Status.INTERRUPTED:
+        return "Se interrumpió antes de terminar: este cambio no está verificado."
+    return _verification(outcome.attempts[-1].verification)
+
+
+def _verification(verification: Verification) -> str:
+    if verification.result == "passed":
+        return "Pasan, en un entorno limpio."
+    if verification.result == "no_new_failures":
+        names = "\n".join(f"- {name}" for name in sorted(failures(verification.output)))
+        return (
+            "El cambio no agrega fallas, pero siguen fallando tests que ya fallaban antes. "
+            f"Si alguno corresponde a este pedido, no está resuelto:\n\n{names}"
+        )
+    log = "\n".join(verification.output.strip().splitlines()[-_LOG_LINES:])
+    return f"Fallan. Final de la salida:\n\n{_quote(log)}"
+
+
+def _attempt(number: int, attempt: Attempt) -> str:
+    passed = "aceptado" if attempt.verification.accepted else "falló la verificación"
+    return f"{number}. {passed}: {' '.join(attempt.summary.split())[:300]}"
+
+
+def render(proposal: Proposal) -> str:
+    outcome = proposal.outcome
+    title = {
+        Status.SOLVED: "Propuesta lista para revisar",
+        Status.NO_CHANGES: "El Coder no propuso cambios",
+        Status.EXHAUSTED: "El Coder no lo logró",
+        Status.INTERRUPTED: "La corrida se interrumpió",
+    }[outcome.status]
+    issue = proposal.issue
+    parts = [
+        f"# {title}",
+        f"{proposal.repo}#{issue.number}: {issue.title}",
+        f"## {'Motivo' if outcome.status is Status.INTERRUPTED else 'Resumen del Coder'}",
+        _quote(outcome.detail) or "> (sin explicación)",
+    ]
+    if outcome.files:
+        parts += ["## Archivos", "\n".join(f"- {path}" for path in outcome.files)]
+        parts += ["## Tests", _tests(outcome)]
+    if len(outcome.attempts) > 1 or outcome.status is Status.EXHAUSTED:
+        history = (_attempt(n, item) for n, item in enumerate(outcome.attempts, 1))
+        parts += ["## Intentos", "\n".join(history)]
+    if proposal.notices:
+        parts += ["## Avisos", "\n".join(f"- {notice}" for notice in proposal.notices)]
+    minutes, seconds = divmod(round(proposal.seconds), 60)
+    parts += [
+        "## Datos",
+        f"- Costo: {proposal.cost_usd:.4f} USD\n"
+        f"- Duración: {minutes} min {seconds} s\n"
+        f"- Versión del código: {proposal.commit}",
+    ]
+    text, _ = redact_text(printable("\n\n".join(parts)))
+    return text + "\n"
+
+
+def save(root: Path, run_id: str, proposal: Proposal) -> SavedProposal:
+    folder = root / proposal.repo.lower().replace("/", "__") / f"{proposal.issue.number}-{run_id}"
+    folder.mkdir(parents=True)
+    report = folder / "informe.md"
+    report.write_text(render(proposal), encoding="utf-8", newline="\n")
+    if not proposal.outcome.diff:
+        return SavedProposal(report, None)
+    diff = folder / "cambio.diff"
+    diff.write_text(proposal.outcome.diff, encoding="utf-8", newline="")
+    return SavedProposal(report, diff)

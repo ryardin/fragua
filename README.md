@@ -2,7 +2,7 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** en construcción. Ya podés conectar tus repos, correr sus tests aislados de tu máquina, poner límites de gasto, usar el kill switch y correr evaluaciones. Todavía no incluye agentes ni escribe en GitHub.
+**Estado:** en construcción. Ya podés conectar un repo, elegir un issue y recibir una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos. Tampoco se midió qué proporción de los issues resuelve.
 
 ## Primeros pasos
 
@@ -14,11 +14,26 @@ fragua init                  # crea tu configuración
 fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura
 fragua test owner/repo       # corre sus tests, aislados de tu máquina
+fragua model check           # comprueba el acceso al modelo de IA, sin gastar
+fragua try owner/repo#12     # propone un cambio para ese issue (usa el modelo: tiene costo)
 ```
 
 `connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
 
 Los límites de gasto que trae la configuración son de ejemplo: revisalos antes de usarlos.
+
+### Qué hace `fragua try`
+
+1. Lee el issue con sus comentarios y actualiza la copia del código.
+2. Corre los tests antes de tocar nada, para saber cuáles ya fallaban.
+3. El agente lee el código, hace el cambio y lo prueba en el contenedor.
+4. Fragua verifica el resultado en otro contenedor limpio. Si falla, el agente corrige hasta 2 veces.
+
+Al final muestra el cambio, el resultado de los tests, los intentos y el costo, y guarda el informe y el diff. Para probarlo en tu carpeta de trabajo, usá el `git apply` que te indica.
+
+Revisá siempre el cambio: que los tests pasen no garantiza que resuelva el issue. Si el repo es público, cualquiera puede escribir en sus issues; el informe avisa cuando un texto parece dar órdenes a la IA, pero puede no detectarlo.
+
+El agente no puede modificar los workflows de GitHub ni la carpeta `.fragua/` del repo. La cantidad de correcciones y de pasos se ajusta en `global_policies.yaml`, en `coder`.
 
 ### Docker
 
@@ -45,7 +60,7 @@ Se aceptan `uv.lock`, `poetry.lock`, `requirements*.txt` y las dependencias decl
 
 ### Modelo de IA
 
-Los agentes van a usar modelos de Anthropic, con tu propia cuenta de la [consola](https://platform.claude.com/), que se paga aparte de una suscripción a Claude. Poné ahí también un límite de gasto. Para dar acceso a Fragua, elegí una opción:
+Los agentes usan modelos de Anthropic, con tu propia cuenta de la [consola](https://platform.claude.com/), que se paga aparte de una suscripción a Claude. Poné ahí también un límite de gasto. Para dar acceso a Fragua, elegí una opción:
 
 - Iniciar sesión con `ant auth login`, de la [CLI de Anthropic](https://github.com/anthropics/anthropic-cli).
 - Crear una clave de API y guardarla en la variable de entorno `ANTHROPIC_API_KEY`.
@@ -68,6 +83,7 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | :--- | :--- |
 | `~/.fragua/config/` | Tu configuración: repos conectados, límites de gasto y modelos. Es un repo git, y cada cambio se usa una vez commiteado |
 | `~/.fragua/repos/owner__repo/` | La copia del código que usa Fragua |
+| `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe y diff |
 | `~/.fragua/state/` | Historial, costos y kill switch |
 
 En Windows, `~` es `C:\Users\<usuario>`. Para usar otra ubicación, definí la variable `FRAGUA_HOME`.
@@ -82,6 +98,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua connect owner/repo` | Conecta un repo o actualiza su copia |
 | `fragua doctor` | Comprueba Docker y el aislamiento |
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
+| `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
 | `fragua model check` | Comprueba la credencial y los modelos, sin gastar |

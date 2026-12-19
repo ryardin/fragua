@@ -64,6 +64,8 @@ class Outcome:
     detail: str
     """Resumen del Coder, o el motivo por el que no terminó."""
     diff: str
+    files: tuple[str, ...]
+    """Archivos que cambia, incluidos los borrados."""
     attempts: tuple[Attempt, ...]
 
 
@@ -101,7 +103,10 @@ class Coder:
         run.emit("coder_finished", {"status": status.value, "attempts": len(attempts)})
         if status is Status.EXHAUSTED:
             run.emit("needs_human_decision", {"attempts": [a.summary[:500] for a in attempts]})
-        return Outcome(status, detail, toolbox.bench.draft.diff(), tuple(attempts))
+        draft = toolbox.bench.draft
+        written, deleted = draft.changes(draft.base)
+        files = tuple(sorted((*written, *deleted)))
+        return Outcome(status, detail, draft.diff(), files, tuple(attempts))
 
     def _work(
         self,

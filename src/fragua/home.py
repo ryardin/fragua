@@ -21,6 +21,10 @@ class Home:
     def eval_reports(self) -> Path:
         return self.root / "eval-reports"
 
+    @property
+    def proposals(self) -> Path:
+        return self.root / "proposals"
+
     def source_of(self, repo: str) -> Path:
         """Copia del repo conectado. GitHub no distingue mayúsculas en `owner/repo`."""
         return self.root / "repos" / repo.lower().replace("/", "__") / "source.git"

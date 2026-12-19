@@ -81,6 +81,17 @@ def fetch_source(target: Path, url: str, branch: str, env: dict[str, str]) -> No
                 remove_tree(leftover)
 
 
+def update_source(source: Path, url: str, branch: str, env: dict[str, str]) -> str:
+    """Trae lo último de la rama y devuelve su commit. No molesta a otra corrida en curso."""
+    options = ("--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc")
+    ref = f"refs/heads/{branch}"
+    try:
+        git(source, "fetch", *options, "--", url, f"+{ref}:{ref}", timeout=_CLONE_TIMEOUT, env=env)
+    except GitError as exc:
+        raise FraguaError(f"no se pudo actualizar la copia del repo: {exc}") from exc
+    return git(source, "rev-parse", ref).strip()
+
+
 def prepare(name: str, home: Home, github: GitHubReader, source: RepoSource) -> Candidate:
     """Consulta GitHub, baja la copia y detecta cómo se prueba. No registra nada todavía."""
     info = github.repo(name)
