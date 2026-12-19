@@ -1,13 +1,13 @@
-"""Fakes en memoria de los puertos de la SF."""
+"""Fakes en memoria de los puertos de Fragua."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from sf.budget.entries import BudgetEntry
-from sf.modes.guard import Effect
-from sf.obs.events import TraceEvent, parse_event
-from sf.obs.trace import RunContext
+from fragua.budget.entries import BudgetEntry
+from fragua.modes.guard import Effect
+from fragua.obs.events import TraceEvent, parse_event
+from fragua.obs.trace import RunContext
 
 
 @dataclass

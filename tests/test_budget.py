@@ -8,17 +8,17 @@ from hypothesis import given
 from hypothesis import strategies as st
 from typer.testing import CliRunner
 
-from sf.budget.entries import BudgetEntry, JsonlBudgetLedger, LedgerError
-from sf.budget.guard import BudgetExceeded, BudgetGuard, CheckpointAndEscalate, WarningLog
-from sf.budget.policy import Action, Level, Scope, evaluate, model_cost
-from sf.cli.main import app
-from sf.config.loader import DirectoryTree, SfConfig, load_tree
-from sf.config.models import BudgetPolicy, RepoEntry
-from sf.errors import SfError
-from sf.modes.guard import ConfigModeStore, WriteGuard
-from sf.modes.kill_switch import KillSwitch
-from sf.obs.trace import CrossPartitionWrite, RunContext
-from sf.schema import UnsupportedSchemaVersion
+from fragua.budget.entries import BudgetEntry, JsonlBudgetLedger, LedgerError
+from fragua.budget.guard import BudgetExceeded, BudgetGuard, CheckpointAndEscalate, WarningLog
+from fragua.budget.policy import Action, Level, Scope, evaluate, model_cost
+from fragua.cli.main import app
+from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
+from fragua.config.models import BudgetPolicy, RepoEntry, Stack
+from fragua.errors import FraguaError
+from fragua.modes.guard import ConfigModeStore, WriteGuard
+from fragua.modes.kill_switch import KillSwitch
+from fragua.obs.trace import CrossPartitionWrite, RunContext
+from fragua.schema import UnsupportedSchemaVersion
 from tests.conftest import TEMPLATE
 from tests.fakes import (
     FakeClock,
@@ -32,7 +32,7 @@ from tests.fakes import (
 from tests.helpers import make_run
 
 NOW = datetime(2026, 1, 15, 15, 0, tzinfo=UTC)
-REPO = RepoEntry(name="org/a", stack="python")
+REPO = RepoEntry(name="org/a", stack=Stack.PYTHON)
 SCOPE = Scope("org/a", "central", 12)
 POLICY = load_tree(DirectoryTree(TEMPLATE)).policies.budget.model_copy(
     update={"timezone": "America/Argentina/Buenos_Aires"}
@@ -67,7 +67,7 @@ def blocked(entries: list[BudgetEntry], now: datetime = NOW, next_cost: str = "0
 class World:
     """`BudgetGuard` con todos sus puertos en memoria."""
 
-    config: SfConfig
+    config: FraguaConfig
     root: Path
     sink: MemoryTraceSink
     clock: FakeClock
@@ -93,7 +93,7 @@ class World:
 
 
 @pytest.fixture
-def world(config: SfConfig, tmp_path: Path, sink: MemoryTraceSink, clock: FakeClock) -> World:
+def world(config: FraguaConfig, tmp_path: Path, sink: MemoryTraceSink, clock: FakeClock) -> World:
     return World(config, tmp_path, sink, clock)
 
 
@@ -109,7 +109,7 @@ def test_model_call_is_recorded_with_price_and_cost(world: World) -> None:
 
 
 def test_model_without_price_is_refused(world: World) -> None:
-    with pytest.raises(SfError, match="precio"):
+    with pytest.raises(FraguaError, match="precio"):
         world.guard().authorize_model_call(world.run(), "otro", 1, 1)
 
 
@@ -218,7 +218,7 @@ def test_daily_cap_resets_at_local_midnight() -> None:
 
 
 def test_repo_can_override_its_daily_cap() -> None:
-    repo = RepoEntry(name="org/a", stack="python", daily_budget_usd=Decimal(1))
+    repo = RepoEntry(name="org/a", stack=Stack.PYTHON, daily_budget_usd=Decimal(1))
     decision = evaluate([entry("1", issue=13)], POLICY, repo, SCOPE, NOW)
     assert [status.level for status in decision.at(Action.PAUSE)] == [Level.DAY]
 

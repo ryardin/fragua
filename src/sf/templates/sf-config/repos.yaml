@@ -1,7 +1,0 @@
-schema_version: 1
-# Un repo sin `mode` opera en `solo-propuestas`.
-repos: []
-#  - name: owner/repo
-#    stack: python-postgresql
-#    base_branch: main
-#    daily_budget_usd: 10

@@ -1,0 +1,5 @@
+schema_version: 1
+
+# `fragua connect owner/repo` agrega repos a esta lista. Además de lo que completa solo, cada repo
+# acepta `daily_budget_usd` (su límite diario) y `mode`. Sin `mode`, opera en `solo-propuestas`.
+repos: []

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from sf.cli.main import app
-from sf.obs.trace import JsonlTraceSink
+from fragua.cli.main import app
+from fragua.obs.trace import JsonlTraceSink
 from tests.fakes import FakeClock
 from tests.helpers import make_run
 
@@ -47,7 +47,7 @@ def test_summary_adds_todays_cost_of_every_instance(options: list[str], tmp_path
 
 def test_domain_errors_have_no_traceback(tmp_path: Path) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "sf", "config", "validate", str(tmp_path)],
+        [sys.executable, "-m", "fragua", "config", "validate", str(tmp_path)],
         capture_output=True,
         encoding="utf-8",
         check=False,

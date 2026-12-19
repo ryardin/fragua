@@ -6,5 +6,5 @@ __pycache__/
 .coverage
 coverage.xml
 mutants/
-.sf-state/
+fragua-state/
 eval-reports/

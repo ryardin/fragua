@@ -1,26 +1,27 @@
 [project]
-name = "sf"
+name = "fragua"
 version = "0.1.0"
-description = "Software Factory: agentes de IA con gobierno determinista"
+description = "Fragua: agentes de IA con gobierno determinista"
 requires-python = ">=3.13"
 dependencies = [
     "httpx==0.29.0",
     "pydantic==2.14.4",
     "pyyaml==6.0.5",
+    "ruamel-yaml==0.19.1",
     "structlog==26.1.0",
     "typer==0.29.5",
     "tzdata==2026.6",
 ]
 
 [project.scripts]
-sf = "sf.cli.main:main"
+fragua = "fragua.cli.main:main"
 
 [build-system]
 requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sf"]
+packages = ["src/fragua"]
 
 [tool.uv]
 add-bounds = "exact"
@@ -28,7 +29,7 @@ add-bounds = "exact"
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-extend-exclude = ["src/sf/templates"]
+extend-exclude = ["src/fragua/templates"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "BLE", "S", "SIM", "RUF", "PT", "DTZ"]
@@ -42,7 +43,7 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 
 [tool.pyright]
 include = ["src", "tests"]
-exclude = ["src/sf/templates", "**/__pycache__"]
+exclude = ["src/fragua/templates", "**/__pycache__"]
 typeCheckingMode = "strict"
 pythonVersion = "3.13"
 
@@ -52,12 +53,12 @@ addopts = "--strict-markers --strict-config"
 markers = ["scenario(id): id del comportamiento que cubre el test (ej. CFG-001-S1)"]
 
 [tool.coverage.run]
-omit = ["src/sf/templates/*"]
-source = ["sf"]
+omit = ["src/fragua/templates/*"]
+source = ["fragua"]
 branch = true
 
 [tool.mutmut]
-paths_to_mutate = ["src/sf/budget/", "src/sf/evals/"]
+paths_to_mutate = ["src/fragua/budget/", "src/fragua/evals/"]
 
 [dependency-groups]
 dev = [

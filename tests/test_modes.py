@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from sf.cli.main import app
-from sf.config.loader import SfConfig
-from sf.errors import SfError
-from sf.gitio import git
-from sf.modes.drill import DrillLog, overdue_notice, run_drill
-from sf.modes.guard import (
+from fragua.cli.main import app
+from fragua.config.loader import FraguaConfig
+from fragua.errors import FraguaError
+from fragua.gitio import git
+from fragua.modes.drill import DrillLog, overdue_notice, run_drill
+from fragua.modes.guard import (
     ConfigModeStore,
     Effect,
     EffectKind,
@@ -22,8 +22,8 @@ from sf.modes.guard import (
     Proposed,
     WriteGuard,
 )
-from sf.modes.kill_switch import ConfigFlag, KillSwitch, KillSwitchActive, LocalOverride
-from sf.modes.runs import KillSwitchWatcher, RunHooks, RunRegistry
+from fragua.modes.kill_switch import ConfigFlag, KillSwitch, KillSwitchActive, LocalOverride
+from fragua.modes.runs import KillSwitchWatcher, RunHooks, RunRegistry
 from tests.conftest import commit_all
 from tests.fakes import FakeClock, FakeSwitchSource, MemoryArtifacts, MemoryTraceSink
 from tests.helpers import make_run, replace_in
@@ -42,19 +42,19 @@ def push_effect(repo: str) -> Effect:
     return Effect(EffectKind.PUSH, repo, "push agent/12-x", "diff --git a/x b/x\n")
 
 
-def make_guard(config: SfConfig, source: FakeSwitchSource | None = None) -> WriteGuard:
+def make_guard(config: FraguaConfig, source: FakeSwitchSource | None = None) -> WriteGuard:
     switch = KillSwitch([source or FakeSwitchSource()])
     return WriteGuard(ConfigModeStore(config), switch, MemoryArtifacts())
 
 
 @pytest.mark.scenario("MODE-001-S1")
-def test_repo_without_mode_only_proposes(config: SfConfig) -> None:
+def test_repo_without_mode_only_proposes(config: FraguaConfig) -> None:
     assert ConfigModeStore(config).mode_of("org/b") == "solo-propuestas"
 
 
 @pytest.mark.scenario("MODE-002-S1")
 def test_push_becomes_an_artifact(
-    config: SfConfig, sink: MemoryTraceSink, clock: FakeClock, tmp_path: Path
+    config: FraguaConfig, sink: MemoryTraceSink, clock: FakeClock, tmp_path: Path
 ) -> None:
     remote = Remote()
     store = FileArtifactStore(tmp_path / "artifacts")
@@ -71,7 +71,7 @@ def test_push_becomes_an_artifact(
 
 @pytest.mark.scenario("MODE-002-S2")
 def test_push_runs_in_normal_mode(
-    config: SfConfig, sink: MemoryTraceSink, clock: FakeClock
+    config: FraguaConfig, sink: MemoryTraceSink, clock: FakeClock
 ) -> None:
     remote = Remote()
     outcome = make_guard(config).execute(make_run(sink, clock), push_effect("org/a"), remote.push)
@@ -80,7 +80,9 @@ def test_push_runs_in_normal_mode(
     assert sink.names() == ["effect_started", "effect_executed"]
 
 
-def test_failed_effect_is_traced(config: SfConfig, sink: MemoryTraceSink, clock: FakeClock) -> None:
+def test_failed_effect_is_traced(
+    config: FraguaConfig, sink: MemoryTraceSink, clock: FakeClock
+) -> None:
     def fail() -> None:
         raise OSError("red caída")
 
@@ -90,10 +92,10 @@ def test_failed_effect_is_traced(config: SfConfig, sink: MemoryTraceSink, clock:
 
 
 def test_effect_on_another_repo_is_refused(
-    config: SfConfig, sink: MemoryTraceSink, clock: FakeClock
+    config: FraguaConfig, sink: MemoryTraceSink, clock: FakeClock
 ) -> None:
     remote = Remote()
-    with pytest.raises(SfError, match="org/a"):
+    with pytest.raises(FraguaError, match="org/a"):
         make_guard(config).execute(
             make_run(sink, clock, repo="org/b"), push_effect("org/a"), remote.push
         )
@@ -102,7 +104,7 @@ def test_effect_on_another_repo_is_refused(
 
 @pytest.mark.scenario("MODE-003-S1")
 def test_kill_command_blocks_writes(
-    config: SfConfig, sink: MemoryTraceSink, clock: FakeClock, tmp_path: Path
+    config: FraguaConfig, sink: MemoryTraceSink, clock: FakeClock, tmp_path: Path
 ) -> None:
     override = LocalOverride(tmp_path / "kill_switch.json")
     guard = WriteGuard(ConfigModeStore(config), KillSwitch([override]), MemoryArtifacts())
@@ -263,5 +265,5 @@ def test_drill_keeps_a_real_activation(tmp_path: Path, clock: FakeClock) -> None
     result = run_drill(override, switch, log, clock, monotonic_with_incident)
     assert not result.passed
     assert override.active_reason() == "incidente real"
-    with pytest.raises(SfError, match="activo"):
+    with pytest.raises(FraguaError, match="activo"):
         run_drill(override, switch, log, clock)

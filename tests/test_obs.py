@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from sf.obs.events import InvalidTraceEvent
-from sf.obs.redact import redact, redact_text
-from sf.obs.trace import CrossPartitionWrite, JsonlTraceSink, read_traces
+from fragua.obs.events import InvalidTraceEvent
+from fragua.obs.redact import redact, redact_text
+from fragua.obs.trace import CrossPartitionWrite, JsonlTraceSink, read_traces
 from tests.fakes import FakeClock, MemoryTraceSink
 from tests.helpers import make_run
 
