@@ -2,14 +2,16 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** en construcción. Ya podés conectar un repo, elegir un issue y recibir una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos. Tampoco se midió qué proporción de los issues resuelve.
+**Estado:** versión 0.1, la primera. Conectás un repo, elegís un issue y recibís una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos.
+
+Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-resuelve-un-modelo), por unos 0,05 USD cada uno. Son chicos, de un solo archivo: en tu repo puede resolver menos y costar más.
 
 ## Primeros pasos
 
 Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/) (`python -m pip install --user uv`; si no queda en el PATH, usar `python -m uv`).
 
 ```sh
-uv tool install git+https://github.com/ryardin/fragua
+uv tool install git+https://github.com/ryardin/fragua@v0.1.0
 fragua init                  # crea tu configuración
 fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura
@@ -21,6 +23,8 @@ fragua try owner/repo#12     # propone un cambio para ese issue (usa el modelo: 
 `connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
 
 Los límites de gasto que trae la configuración son de ejemplo: revisalos antes de usarlos.
+
+Para actualizar, instalá la versión nueva con `--force`. Las novedades están en [CHANGELOG.md](CHANGELOG.md) y tu versión, en `fragua --version`.
 
 ### Qué hace `fragua try`
 

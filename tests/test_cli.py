@@ -1,5 +1,6 @@
 import subprocess
 import sys
+import tomllib
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +17,14 @@ from tests.helpers import make_run
 @pytest.fixture
 def options(config_repo: Path, tmp_path: Path) -> list[str]:
     return ["--config-repo", str(config_repo), "--state-dir", str(tmp_path / "state")]
+
+
+def test_version_matches_the_package() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]
+    result = CliRunner().invoke(app, ["--version"])
+    assert (result.exit_code, result.output) == (0, f"fragua {project['version']}\n")
+    changes = Path("CHANGELOG.md").read_text("utf-8")
+    assert f"## {project['version']}" in changes
 
 
 def test_status_and_drill(options: list[str]) -> None:
