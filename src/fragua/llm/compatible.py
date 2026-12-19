@@ -11,6 +11,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from fragua.config.models import Endpoint
+from fragua.llm.credentials import clean_key, rejected_key
 from fragua.llm.messages import (
     Message,
     ModelError,
@@ -278,7 +279,7 @@ class CompatibleProvider:
     ) -> httpx.Response:
         headers: dict[str, str] = {}
         if variable := self.endpoint.key_env:
-            key = os.environ.get(variable, "").strip()
+            key = self._key()
             if not key:
                 raise ModelError(
                     f"falta la clave de `{self.name}`: guardala en la variable {variable}"
@@ -302,15 +303,32 @@ class CompatibleProvider:
             self.sleep(wait)
         raise AssertionError("inalcanzable")  # pragma: no cover
 
+    def _key(self) -> str:
+        variable = self.endpoint.key_env
+        return clean_key(os.environ.get(variable), variable) if variable else ""
+
     def _expect_ok(self, response: httpx.Response) -> httpx.Response:
         if response.status_code == 200:
             return response
         detail = _error_detail(response)
+        if key := self._key():
+            # Algunos servidores repiten en el error la clave que recibieron.
+            detail = detail.replace(key, "[clave]")
         # Gemini responde 400, y no 401, si la clave es incorrecta o venció.
         bad_key = response.status_code == 400 and "api key" in detail.lower()
         match 401 if bad_key else response.status_code:
-            case 401 | 403:
-                reason = f"`{self.name}` rechazó la clave de {self.endpoint.key_env}{detail}"
+            case 401 if self.endpoint.key_env:
+                reason = f"{rejected_key(self.name, self.endpoint.key_env, key)}{detail}"
+            case 401:
+                reason = (
+                    f"`{self.name}` pide una clave: indicá en `key_env`, en routing_rules.yaml, "
+                    f"la variable de entorno que la contiene{detail}"
+                )
+            case 403:
+                reason = (
+                    f"`{self.name}` no te permite usar este modelo: puede faltarle permiso a tu "
+                    f"clave o a tu cuenta{detail}"
+                )
             case 404:
                 reason = f"`{self.name}` no encontró el modelo o la dirección{detail}"
             case 429:

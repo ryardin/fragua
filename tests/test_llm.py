@@ -8,6 +8,7 @@ import anthropic
 import httpx
 import httpx2
 import pytest
+from anthropic.lib.credentials import AccessToken
 from typer.testing import CliRunner
 
 from fragua.budget.guard import BudgetExceeded, BudgetGuard, WarningLog
@@ -358,9 +359,9 @@ TOOL_REPLY = (
 )
 
 
-def client(handler: Callable[[httpx2.Request], httpx2.Response]) -> ClaudeProvider:
+def client(handler: Callable[[httpx2.Request], httpx2.Response], key: str = "k") -> ClaudeProvider:
     http = anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler))
-    return ClaudeProvider(anthropic.Anthropic(api_key="k", http_client=http, max_retries=0))
+    return ClaudeProvider(anthropic.Anthropic(api_key=key, http_client=http, max_retries=0))
 
 
 def claude(seen: list[httpx2.Request], body: str = TOOL_REPLY) -> ClaudeProvider:
@@ -431,7 +432,7 @@ def test_unknown_stop_reason_is_not_taken_as_success() -> None:
     ("status", "expected"),
     [
         (400, "rechazó el pedido"),
-        (401, "no es válida"),
+        (401, "rechazó la clave de ANTHROPIC_API_KEY"),
         (403, "no tiene permiso"),
         (404, "no existe"),
         (429, "límite de uso"),
@@ -648,6 +649,7 @@ def test_rate_limit_is_waited_out(gemini_key: None) -> None:
             "rechazó la clave de GEMINI_API_KEY",
             False,
         ),
+        (httpx.Response(403, json={"error": "país"}), "no te permite usar.*país", False),
         (httpx.Response(404, json={"error": "no está"}), "no encontró.*no está", False),
         (httpx.Response(302, headers={"location": "https://otro.com"}), "error 302", False),
         (httpx.ConnectError("x"), "no hay conexión", False),
@@ -674,6 +676,100 @@ def test_missing_key_names_the_variable(monkeypatch: pytest.MonkeyPatch) -> None
     with pytest.raises(ModelError, match=r"falta la clave de `gemini`.*GEMINI_API_KEY"):
         server.provider().check("m")
     assert server.seen == []
+
+
+KEY = "sk-ant-api03-0123456789"
+BAD_KEYS = {
+    f"\x16{KEY}": "invisibles",
+    f"\x1b[200~{KEY}\x1b[201~": "invisibles",
+    f"{KEY}\u200b": "invisibles",
+    f"{KEY}ñ": "no van en una clave",
+    f"{KEY[:9]}\n{KEY[9:]}": "invisibles",
+    f"{KEY[:9]} {KEY[9:]}": "espacios en el medio",
+    f'"{KEY}"': "comillas",
+    f"{KEY}'": "comillas",
+    KEY * 2: "dos veces",
+}
+
+
+@pytest.mark.parametrize(("key", "problem"), BAD_KEYS.items())
+@pytest.mark.parametrize("name", ["anthropic", *(n for n, e in PRESETS.items() if e.key_env)])
+def test_badly_pasted_key_is_never_sent(
+    monkeypatch: pytest.MonkeyPatch, name: str, key: str, problem: str
+) -> None:
+    def refuse(_: httpx2.Request) -> httpx2.Response:
+        raise AssertionError("la clave no se tiene que enviar")
+
+    server = Server([])
+    if name == "anthropic":
+        variable, provider = "ANTHROPIC_API_KEY", client(refuse, key)
+    else:
+        variable, provider = PRESETS[name].key_env or "", server.provider(name)
+        monkeypatch.setenv(variable, key)
+    for call in (lambda: provider.check("m"), lambda: provider.complete(request())):
+        with pytest.raises(ModelError, match=f"{variable} quedó mal pegada.*{problem}") as caught:
+            call()
+        assert KEY not in str(caught.value)
+    assert server.seen == []
+
+
+def test_key_with_the_variable_name_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "GEMINI_API_KEY=abc")
+    with pytest.raises(ModelError, match="nombre de la variable"):
+        Server([]).provider().check("m")
+
+
+@pytest.mark.parametrize(
+    ("name", "key", "expected"),
+    [
+        ("gemini", KEY, "parece una clave de `anthropic`"),
+        ("openai", "gsk_123", "parece una clave de `groq`"),
+        ("groq", "gsk_123", "de 7 caracteres: puede estar incompleta, vencida"),
+        ("mistral", "abc", "de 3 caracteres: puede estar incompleta, vencida"),
+    ],
+)
+def test_rejected_key_says_why_without_showing_it(
+    monkeypatch: pytest.MonkeyPatch, name: str, key: str, expected: str
+) -> None:
+    monkeypatch.setenv(PRESETS[name].key_env or "", key)
+    echo = httpx.Response(401, json={"error": {"message": f"Incorrect key: {key}"}})
+    with pytest.raises(ModelError, match=expected) as caught:
+        Server([echo]).provider(name).check("m")
+    assert "Incorrect key: [clave]" in str(caught.value)
+    assert key not in str(caught.value)
+
+
+def test_server_that_unexpectedly_asks_for_a_key() -> None:
+    with pytest.raises(ModelError, match=r"`ollama` pide una clave.*key_env"):
+        Server([httpx.Response(401)]).provider("ollama").check("m")
+
+
+def test_claude_credentials_are_told_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    def reject(_: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"type": "error", "error": {"message": "x"}})
+
+    with pytest.raises(ModelError, match="parece una clave de `gemini`"):
+        client(reject, "AIza123").check("m")
+    with pytest.raises(ModelError, match="falta la credencial"):
+        client(reject, " ").check("m")
+
+    http = anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(reject))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    token = anthropic.Anthropic(auth_token="t", http_client=http, max_retries=0)
+    with pytest.raises(ModelError, match="rechazó la clave de ANTHROPIC_AUTH_TOKEN"):
+        ClaudeProvider(token).check("m")
+
+    def login(*, force_refresh: bool = False) -> AccessToken:
+        return AccessToken("t")
+
+    session = anthropic.Anthropic(credentials=login, http_client=http, max_retries=0)
+    with pytest.raises(ModelError, match=r"sesión.*ant auth login"):
+        ClaudeProvider(session).check("m")
+
+
+def test_claude_key_is_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", f" {KEY}\n")
+    assert ClaudeProvider().client.api_key == KEY
 
 
 def test_availability_check(gemini_key: None, monkeypatch: pytest.MonkeyPatch) -> None:

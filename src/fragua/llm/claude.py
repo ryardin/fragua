@@ -12,6 +12,7 @@ from anthropic.types import (
     ToolResultBlockParam,
 )
 
+from fragua.llm.credentials import clean_key, rejected_key
 from fragua.llm.messages import (
     Message,
     ModelError,
@@ -68,10 +69,35 @@ def _message(message: Message) -> MessageParam:
     return {"role": "assistant", "content": content}
 
 
-def _explain(exc: anthropic.AnthropicError) -> str:
+def _client() -> anthropic.Anthropic:
+    client = anthropic.Anthropic()
+    # El SDK las usa tal cual: un salto de línea al final alcanza para que las rechacen.
+    client.api_key = client.api_key and client.api_key.strip()
+    client.auth_token = client.auth_token and client.auth_token.strip()
+    return client
+
+
+def _key(client: anthropic.Anthropic) -> tuple[str, str]:
+    """Variable y clave en uso; vacías con `ant auth login`. Falla si está mal pegada."""
+    if client.api_key is not None:
+        variable, raw = "ANTHROPIC_API_KEY", client.api_key
+    elif client.auth_token is not None:
+        variable, raw = "ANTHROPIC_AUTH_TOKEN", client.auth_token
+    else:
+        return "", ""
+    key = clean_key(raw, variable)
+    if not key:
+        raise ModelError(_NO_CREDENTIALS)
+    return variable, key
+
+
+def _explain(exc: anthropic.AnthropicError, client: anthropic.Anthropic) -> str:
     match exc:
         case anthropic.AuthenticationError():
-            return "la credencial del modelo no es válida o venció"
+            variable, key = _key(client)
+            if key:
+                return rejected_key(NAME, variable, key)
+            return "tu sesión de Anthropic no es válida o venció: ejecutá `ant auth login`"
         case anthropic.PermissionDeniedError():
             return f"la credencial no tiene permiso para usar este modelo: {exc.message}"
         case anthropic.NotFoundError():
@@ -149,7 +175,7 @@ def _reply(message: anthropic.types.Message) -> Reply:
 class ClaudeProvider:
     """Toma la credencial del entorno. Nunca pasa por la configuración ni por el sandbox."""
 
-    client: anthropic.Anthropic = field(default_factory=lambda: anthropic.Anthropic())
+    client: anthropic.Anthropic = field(default_factory=_client)
 
     def check(self, model: str) -> None:
         # Contar tokens es gratis y exige una credencial válida y acceso al modelo.
@@ -157,6 +183,7 @@ class ClaudeProvider:
         self.count_tokens(ModelRequest(model, "", hello, (), 1, None, cache=False))
 
     def count_tokens(self, request: ModelRequest) -> int:
+        _key(self.client)
         parameters = _parameters(request)
         try:
             count = self.client.messages.count_tokens(
@@ -173,11 +200,12 @@ class ClaudeProvider:
                 raise ModelError(_NO_CREDENTIALS) from exc
             raise
         except anthropic.AnthropicError as exc:
-            raise ModelError(_explain(exc)) from exc
+            raise ModelError(_explain(exc, self.client)) from exc
         return count.input_tokens
 
     def complete(self, request: ModelRequest, on_wait: OnWait = ignore_wait) -> Reply:
         """El SDK reintenta por su cuenta, pocas veces, y no avisa: `on_wait` no se usa."""
+        _key(self.client)
         parameters = _parameters(request)
         started: Usage | None = None
         try:
@@ -195,7 +223,9 @@ class ClaudeProvider:
                         started = _usage(event.message.usage)
                 message = stream.get_final_message()
         except (anthropic.AnthropicError, KeyboardInterrupt) as exc:
-            reason = _explain(exc) if isinstance(exc, anthropic.AnthropicError) else "la cancelaste"
+            reason = "la cancelaste"
+            if isinstance(exc, anthropic.AnthropicError):
+                reason = _explain(exc, self.client)
             raise ModelInterrupted(
                 f"se interrumpió la llamada al modelo: {reason}",
                 # No se sabe cuánto llegó a escribir: se cuenta el máximo.
