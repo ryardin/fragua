@@ -1,0 +1,256 @@
+"""Contenedor descartable donde corre el código de los repos, aislado de la máquina."""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Final
+
+from fragua.config.models import Stack
+from fragua.errors import FraguaError
+from fragua.gitio import git
+
+IMAGES: Final = {
+    Stack.PYTHON: "python:3.13-slim"
+    "@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
+    Stack.NODE: "node:24-slim"
+    "@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8",
+}
+LABEL: Final = "fragua.sandbox"
+INSTALL_URL: Final = "https://docs.docker.com/get-started/get-docker/"
+_USER: Final = "1000:1000"
+_CONTROL_TIMEOUT: Final = 60
+_PULL_TIMEOUT: Final = 1800
+# Docker copia al contenedor el proxy configurado en la máquina, que puede incluir una clave.
+_PROXY_VARIABLES: Final = tuple(
+    name
+    for base in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
+    for name in (base, base.lower())
+)
+# El repo no decide qué se copia ni hace correr filtros (como LFS) en la máquina.
+_RAW_ATTRIBUTES: Final = (
+    "* -text -filter -ident -working-tree-encoding -export-ignore -export-subst\n"
+)
+
+
+class SandboxError(FraguaError):
+    pass
+
+
+@dataclass(frozen=True)
+class Limits:
+    cpus: float = 2
+    memory_mb: int = 4096
+    disk_mb: int = 2048
+    """El disco del sandbox está en memoria: cuenta dentro de `memory_mb`."""
+    processes: int = 512
+    lifetime_seconds: int = 3600
+    """El contenedor se destruye solo al cumplirse, aunque Fragua ya no esté."""
+    output_bytes: int = 1_000_000
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int | None
+    """`None` si se cortó por tiempo."""
+    output: str
+    """Salida estándar y de error; si es muy larga, solo el final."""
+    truncated: bool
+
+    @property
+    def timed_out(self) -> bool:
+        return self.exit_code is None
+
+
+def _docker(*args: str, timeout: float = _CONTROL_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise SandboxError(f"falta instalar Docker: {INSTALL_URL}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SandboxError(f"Docker no responde: {exc}") from exc
+
+
+def explain(error: str, platform: str, wsl_installed: bool) -> str:
+    """Traduce una falla de Docker a lo que el usuario tiene que hacer."""
+    if "permission denied" in error.lower():
+        return (
+            "tu usuario no tiene permiso para usar Docker: "
+            "https://docs.docker.com/engine/install/linux-postinstall/"
+        )
+    if platform == "win32" and not wsl_installed:
+        return (
+            "a Docker le falta WSL: ejecutá `wsl --install --no-distribution` como administrador, "
+            "reiniciá Windows y abrí Docker Desktop"
+        )
+    if platform == "linux":
+        return (
+            f"el motor de Docker no responde: inicialo con `sudo systemctl start docker` ({error})"
+        )
+    return f"Docker no responde: abrí Docker Desktop y esperá a que inicie ({error})"
+
+
+def _wsl_installed() -> bool:
+    try:
+        status = subprocess.run(["wsl", "--status"], capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return status.returncode == 0
+
+
+def check_docker() -> int:
+    """Comprueba que Docker pueda correr el sandbox. Devuelve cuántos procesadores tiene."""
+    info = _docker("info", "--format", "{{.OSType}} {{.NCPU}}")
+    found = re.fullmatch(r"(\w+) (\d+)", info.stdout.strip())
+    if info.returncode != 0 or found is None or found[2] == "0":
+        wsl = sys.platform != "win32" or _wsl_installed()
+        raise SandboxError(explain(info.stderr.strip(), sys.platform, wsl))
+    if found[1] != "linux":
+        raise SandboxError(
+            "Docker está en modo contenedores de Windows: "
+            "elegí «Switch to Linux containers» en el menú de Docker Desktop"
+        )
+    return int(found[2])
+
+
+def has_image(image: str) -> bool:
+    return _docker("image", "inspect", image).returncode == 0
+
+
+def pull_image(image: str) -> None:
+    result = _docker("pull", "--quiet", image, timeout=_PULL_TIMEOUT)
+    if result.returncode != 0:
+        raise SandboxError(f"no se pudo bajar {image}: {result.stderr.strip()}")
+
+
+@dataclass
+class _Tail:
+    """Guarda el final de la salida, para que un comando no agote la memoria de la máquina."""
+
+    limit: int
+    data: bytearray = field(default_factory=lambda: bytearray())
+    truncated: bool = False
+
+    def drain(self, stream: IO[bytes]) -> None:
+        while chunk := os.read(stream.fileno(), 65536):
+            self.data += chunk
+            if len(self.data) > 2 * self.limit:
+                self._trim()
+        self._trim()
+
+    def _trim(self) -> None:
+        if len(self.data) > self.limit:
+            del self.data[: -self.limit]
+            self.truncated = True
+
+
+@dataclass(frozen=True)
+class Sandbox:
+    name: str
+    limits: Limits
+
+    def run(self, command: str, timeout: float) -> CommandResult:
+        """Corre un comando de shell en la copia del repo. Al volver no queda ningún proceso."""
+        return self._exec(command, timeout, None)
+
+    def load(self, source: Path, commit: str = "HEAD") -> None:
+        """Copia los archivos de un commit tal como están guardados en git."""
+        info = source / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text(_RAW_ATTRIBUTES, encoding="utf-8", newline="\n")
+        sha = git(source, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}")
+        with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
+            archive = Path(folder) / "repo.tar"
+            git(source, "archive", "--format=tar", "-o", str(archive), sha.strip(), timeout=600)
+            with archive.open("rb") as stream:
+                result = self._exec("tar -xf - --no-same-owner", 600, stream)
+        if result.exit_code != 0:
+            raise SandboxError(f"no se pudo copiar el repo al sandbox: {result.output.strip()}")
+
+    def close(self) -> None:
+        """Destruye el contenedor con todo lo que tenga adentro. Se puede repetir."""
+        result = _docker("rm", "--force", "--volumes", self.name)
+        gone = ("No such container", "already in progress")
+        if result.returncode != 0 and not any(text in result.stderr for text in gone):
+            raise SandboxError(
+                f"no se pudo borrar el contenedor {self.name}: {result.stderr.strip()}"
+            )
+
+    def _exec(self, command: str, timeout: float, stdin: IO[bytes] | None) -> CommandResult:
+        interactive = ("--interactive",) if stdin else ()
+        process = subprocess.Popen(
+            ["docker", "exec", *interactive, "--user", _USER, self.name, "bash", "-c", command],
+            stdin=stdin or subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        assert process.stdout is not None  # noqa: S101 - siempre existe con PIPE
+        tail = _Tail(self.limits.output_bytes)
+        reader = threading.Thread(target=tail.drain, args=(process.stdout,), daemon=True)
+        reader.start()
+        exit_code: int | None = None
+        try:
+            exit_code = process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            process.kill()
+            process.wait()
+        self._kill_processes()
+        reader.join(10)
+        return CommandResult(exit_code, tail.data.decode("utf-8", "replace"), tail.truncated)
+
+    def _kill_processes(self) -> None:
+        """Cortar `docker exec` no detiene lo que corre adentro: hay que matarlo ahí.
+
+        El proceso principal es de root, así que esta señal no lo alcanza.
+        """
+        kill = "kill -9 -1 2>/dev/null; exit 0"
+        result = _docker("exec", "--user", _USER, self.name, "sh", "-c", kill)
+        if result.returncode != 0:
+            raise SandboxError(f"el sandbox dejó de funcionar: {result.stderr.strip()}")
+
+
+@contextmanager
+def open_sandbox(image: str, limits: Limits | None = None) -> Generator[Sandbox]:
+    """Contenedor nuevo, sin red, credenciales ni carpetas de la máquina. Se destruye al salir."""
+    limits = limits or Limits()
+    cpus = min(limits.cpus, check_docker())
+    if not has_image(image):
+        pull_image(image)
+    sandbox = Sandbox(f"fragua-{uuid.uuid4().hex[:12]}", limits)
+    tmpfs = "rw,exec,nosuid,nodev,uid=1000,gid=1000"
+    try:
+        started = _docker(
+            *("run", "--detach", "--rm", "--init", "--pull", "never"),
+            *("--name", sandbox.name, "--label", LABEL, "--hostname", "sandbox"),
+            *("--network", "none", "--read-only", "--cap-drop", "ALL"),
+            *("--security-opt", "no-new-privileges", "--log-driver", "none"),
+            *("--cpus", str(cpus), "--pids-limit", str(limits.processes)),
+            *("--memory", f"{limits.memory_mb}m", "--memory-swap", f"{limits.memory_mb}m"),
+            *("--tmpfs", f"/work:{tmpfs},size={limits.disk_mb}m"),
+            *("--tmpfs", f"/tmp:{tmpfs},size={limits.disk_mb // 4}m"),  # noqa: S108
+            *(part for name in _PROXY_VARIABLES for part in ("--env", f"{name}=")),
+            *("--env", "HOME=/tmp", "--workdir", "/work", "--user", "0:0"),
+            *("--entrypoint", "sleep", image, str(limits.lifetime_seconds)),
+        )
+        if started.returncode != 0:
+            raise SandboxError(f"no se pudo iniciar el sandbox: {started.stderr.strip()}")
+        yield sandbox
+    finally:
+        sandbox.close()

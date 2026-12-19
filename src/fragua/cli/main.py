@@ -45,6 +45,7 @@ from fragua.home import default_home
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.trace import read_traces
+from fragua.sandbox import IMAGES, check_docker, has_image, open_sandbox, pull_image
 from fragua.scaffold import create_config, create_example_dataset
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, help="Fragua")
@@ -124,6 +125,27 @@ def init(
     typer.echo("Los límites de gasto y los modelos son de ejemplo: revisalos antes de usarlos.")
 
 
+@app.command("doctor")
+def doctor() -> None:
+    """Comprueba que esta máquina tenga lo necesario para correr el código de tus repos."""
+    try:
+        check_docker()
+    except FraguaError as exc:
+        typer.echo(f"FALTA Docker: {exc}")
+        raise typer.Exit(1) from exc
+    typer.echo("OK    Docker")
+    image = IMAGES[Stack.PYTHON]
+    if not has_image(image):
+        typer.echo("Bajando la imagen del sandbox…")
+        pull_image(image)
+    with open_sandbox(image) as sandbox:
+        result = sandbox.run("ls /sys/class/net", 30)
+    if result.exit_code != 0 or result.output.split() != ["lo"]:
+        typer.echo(f"FALLA Sandbox: no quedó aislado de la red: {result.output.strip()}")
+        raise typer.Exit(1)
+    typer.echo("OK    Sandbox: funciona y no tiene acceso a la red")
+
+
 def _choose(
     detections: tuple[Detection, ...], stack: Stack | None, command: str | None, yes: bool
 ) -> tuple[Stack, str]:
@@ -184,6 +206,7 @@ def connect_repo(
     typer.echo(f"  Rama base: {entry.base_branch}")
     typer.echo(f"  Tests: {entry.test_command}")
     typer.echo(f"  Copia del código: {candidate.path}")
+    typer.echo("Para comprobar si tu máquina puede correr sus tests: fragua doctor")
 
 
 @config_app.command("validate")

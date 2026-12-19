@@ -1,6 +1,6 @@
 # Desarrollo de Fragua
 
-Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/).
+Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/). Los tests del sandbox necesitan Docker en ejecución; sin él se saltean.
 
 ```sh
 uv sync --frozen
