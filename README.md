@@ -81,7 +81,7 @@ fragua model check --role coder    # comprueba la clave y el modelo, sin gastar
 
 - **El modelo tiene que poder usar herramientas** (*tool calling* o *function calling*). La calidad de las propuestas depende mucho del modelo: los chicos, como los que entran en una PC común, suelen fallar.
 - **Límites de gasto:** antes de cada llamada, Fragua calcula su costo máximo con los precios que indicaste y no la hace si supera alguno de tus límites. Esos precios no se actualizan solos. Poné también un límite en la cuenta del proveedor.
-- **Planes gratuitos:** indicá `--input-price 0 --output-price 0`. Suelen permitir pocas llamadas por día, y cada issue necesita varias. Algunos proveedores usan lo que les enviás para mejorar sus productos, como el [plan gratuito de Gemini](https://ai.google.dev/gemini-api/terms): revisá las condiciones antes de usarlos con código privado.
+- **Planes gratuitos:** indicá `--input-price 0 --output-price 0`. Suelen permitir pocas llamadas o pocos tokens por minuto y por día, y cada issue necesita varias llamadas. Si el proveedor rechaza el pedido por su tamaño, bajá `max_output_tokens` en `routing_rules.yaml`. Algunos proveedores usan lo que les enviás para mejorar sus productos, como el [plan gratuito de Gemini](https://ai.google.dev/gemini-api/terms): revisá las condiciones antes de usarlos con código privado.
 - **Ollama:** ampliá la memoria de conversación con `OLLAMA_CONTEXT_LENGTH` (por ejemplo, 32768). Si queda corta, el modelo pierde el principio del pedido sin avisar.
 - **Otros servidores:** sirve cualquiera compatible con la API Chat Completions de OpenAI. Se declara en `providers`, en `routing_rules.yaml`.
 

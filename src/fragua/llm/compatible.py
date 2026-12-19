@@ -52,6 +52,7 @@ _STOPS: Final[Mapping[str, Literal["done", "tools", "truncated", "refused"]]] = 
     "content_filter": "refused",
 }
 _RETRIES: Final = 4
+_TEMPORARY: Final = frozenset({429, 500, 502, 503, 504, 529})
 _MAX_WAIT: Final = 60
 _MESSAGE_OVERHEAD: Final = 50
 
@@ -295,7 +296,9 @@ class CompatibleProvider:
         if response.status_code == 200:
             return response
         detail = _error_detail(response)
-        match response.status_code:
+        # Gemini responde 400, y no 401, si la clave es incorrecta o venció.
+        bad_key = response.status_code == 400 and "api key" in detail.lower()
+        match 401 if bad_key else response.status_code:
             case 401 | 403:
                 reason = f"`{self.name}` rechazó la clave de {self.endpoint.key_env}{detail}"
             case 404:
@@ -311,7 +314,7 @@ class CompatibleProvider:
 
 def _wait(response: httpx.Response, attempt: int) -> float | None:
     """Segundos de espera antes de reintentar, o `None` si no tiene sentido."""
-    if response.status_code not in (429, 503) or attempt == _RETRIES:
+    if response.status_code not in _TEMPORARY or attempt == _RETRIES:
         return None
     try:
         wait = float(response.headers["retry-after"])
