@@ -137,6 +137,7 @@ class State:
 
 
 _DIFF_LINES = 200
+_SLOW_REPLY = 30
 
 
 def _warn(message: str) -> None:
@@ -334,6 +335,13 @@ class _Progress:
             case "tool_call":
                 target = " ".join(str(event.data["target"]).split())[:90]
                 typer.echo(f"  {event.data['tool']} {printable(target)}".rstrip())
+            case "model_wait":
+                typer.echo(
+                    f"  {event.model}: {event.data['reason']}. "
+                    f"Reintento en {event.data['seconds']:.0f} s…"
+                )
+            case "model_answered" if float(str(event.data["seconds"])) >= _SLOW_REPLY:
+                typer.echo(f"  {event.model} tardó {event.data['seconds']:.0f} s en responder.")
             case "verification" if event.data["result"] == "failed":
                 typer.echo("  La verificación falló.")
             case "injection_suspected":

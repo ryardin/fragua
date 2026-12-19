@@ -17,12 +17,14 @@ from fragua.llm.messages import (
     ModelError,
     ModelInterrupted,
     ModelRequest,
+    OnWait,
     Reply,
     ToolCall,
     ToolResults,
     UnusableReply,
     Usage,
     UserMessage,
+    ignore_wait,
 )
 from fragua.llm.untrusted import Untrusted
 
@@ -174,7 +176,8 @@ class ClaudeProvider:
             raise ModelError(_explain(exc)) from exc
         return count.input_tokens
 
-    def complete(self, request: ModelRequest) -> Reply:
+    def complete(self, request: ModelRequest, on_wait: OnWait = ignore_wait) -> Reply:
+        """El SDK reintenta por su cuenta, pocas veces, y no avisa: `on_wait` no se usa."""
         parameters = _parameters(request)
         started: Usage | None = None
         try:

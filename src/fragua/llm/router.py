@@ -1,5 +1,6 @@
 """Única puerta hacia los modelos: elige según el rol y controla el gasto antes de cada llamada."""
 
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -88,12 +89,22 @@ class ModelRouter:
         )
         tokens = provider.count_tokens(request)
         self.budget.authorize_model_call(run, route.model, tokens, route.max_output_tokens)
+        waited = 0.0
+
+        def on_wait(seconds: float, reason: str) -> None:
+            nonlocal waited
+            waited += seconds
+            run.emit("model_wait", {"seconds": seconds, "reason": reason}, model=route.model)
+
+        started = time.monotonic()
         try:
-            reply = provider.complete(request)
+            reply = provider.complete(request, on_wait)
         except ModelInterrupted as exc:
             if exc.usage:
                 self._record(run, route.model, exc.usage)
             raise
+        answered = round(time.monotonic() - started - waited, 1)
+        run.emit("model_answered", {"seconds": answered, "waited": waited}, model=route.model)
         self._record(run, route.model, reply.usage)
         if reply.stop == "refused":
             raise UnusableReply(f"{route.model} se negó a responder por sus reglas de seguridad")

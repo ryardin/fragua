@@ -17,7 +17,7 @@ from fragua.errors import FraguaError
 from fragua.github import GitHubError, HttpGitHub, Issue, RepoInfo, parse_issue
 from fragua.gitio import git
 from fragua.home import Home
-from fragua.llm.messages import Reply, ToolCall, Usage
+from fragua.llm.messages import OnWait, Reply, ToolCall, Usage
 from fragua.proposals import Proposal, render, save
 from fragua.scaffold import create_config
 from tests.conftest import commit_all
@@ -238,13 +238,26 @@ def attempt(
 
 
 def test_issue_to_proposal(
-    image: str, attempt: Try, connected: Home, requests: list[httpx.Request], tmp_path: Path
+    image: str,
+    attempt: Try,
+    connected: Home,
+    requests: list[httpx.Request],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    code, output = attempt(ScriptedProvider([edit("a + b"), says("Sumaba mal")]))
+    monkeypatch.setattr(cli, "_SLOW_REPLY", 0)
+
+    def wait(on_wait: OnWait) -> None:
+        on_wait(20, "límite de uso")
+
+    provider = ScriptedProvider([edit("a + b"), says("Sumaba mal")], on_call=wait)
+    code, output = attempt(provider)
     assert code == 0, output
     for expected in (
         "org/tienda#12: La suma resta",
         "Gasto máximo de esta corrida: 5.00 USD",
+        "  claude-opus-5-5: límite de uso. Reintento en 20 s…",
+        "  claude-opus-5-5 tardó ",
         "  editar app.py",
         "Propuesta lista para revisar",
         "Pasan, en un entorno limpio.",

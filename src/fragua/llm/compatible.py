@@ -16,12 +16,14 @@ from fragua.llm.messages import (
     ModelError,
     ModelInterrupted,
     ModelRequest,
+    OnWait,
     Reply,
     ToolCall,
     ToolResults,
     UnusableReply,
     Usage,
     UserMessage,
+    ignore_wait,
 )
 from fragua.llm.untrusted import Untrusted
 
@@ -195,10 +197,10 @@ class CompatibleProvider:
         body = self._body(request)
         return _size(body) + _MESSAGE_OVERHEAD * len(body["messages"])
 
-    def complete(self, request: ModelRequest) -> Reply:
+    def complete(self, request: ModelRequest, on_wait: OnWait = ignore_wait) -> Reply:
         worst = Usage(self.count_tokens(request), request.max_output_tokens)
         try:
-            response = self._send("POST", "chat/completions", self._body(request), worst)
+            response = self._send("POST", "chat/completions", self._body(request), worst, on_wait)
         except KeyboardInterrupt as exc:
             raise ModelInterrupted("cancelaste la llamada al modelo", worst) from exc
         try:
@@ -267,7 +269,12 @@ class CompatibleProvider:
         return body
 
     def _send(
-        self, method: str, path: str, body: object = None, worst: Usage | None = None
+        self,
+        method: str,
+        path: str,
+        body: object = None,
+        worst: Usage | None = None,
+        on_wait: OnWait = ignore_wait,
     ) -> httpx.Response:
         headers: dict[str, str] = {}
         if variable := self.endpoint.key_env:
@@ -290,6 +297,8 @@ class CompatibleProvider:
             wait = _wait(response, attempt)
             if wait is None:
                 return response
+            limited = response.status_code == 429
+            on_wait(wait, "límite de uso" if limited else f"error {response.status_code}")
             self.sleep(wait)
         raise AssertionError("inalcanzable")  # pragma: no cover
 

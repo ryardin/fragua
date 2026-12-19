@@ -1,6 +1,6 @@
 """Vocabulario común entre los agentes y los proveedores de modelos."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -93,6 +93,13 @@ class ModelRequest:
     cache: bool
 
 
+type OnWait = Callable[[float, str], None]
+"""Recibe los segundos de espera antes de un reintento y el motivo."""
+
+
+def ignore_wait(seconds: float, reason: str) -> None: ...
+
+
 class ModelProvider(Protocol):
     def check(self, model: str) -> None:
         """Falla si la credencial no sirve o el modelo no está disponible. No genera gasto."""
@@ -102,4 +109,4 @@ class ModelProvider(Protocol):
         """Tokens de entrada del pedido, o una cota superior. No genera gasto."""
         ...
 
-    def complete(self, request: ModelRequest) -> Reply: ...
+    def complete(self, request: ModelRequest, on_wait: OnWait = ignore_wait) -> Reply: ...
