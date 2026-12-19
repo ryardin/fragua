@@ -2,7 +2,7 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** en construcción. Ya podés conectar tus repos, poner límites de gasto, usar el kill switch y correr evaluaciones. Todavía no incluye agentes ni escribe en GitHub.
+**Estado:** en construcción. Ya podés conectar tus repos, comprobar que tu máquina pueda aislar su código, poner límites de gasto, usar el kill switch y correr evaluaciones. Todavía no incluye agentes ni escribe en GitHub.
 
 ## Primeros pasos
 
@@ -11,12 +11,23 @@ Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/) (`python -m pip ins
 ```sh
 uv tool install git+https://github.com/ryardin/fragua
 fragua init                  # crea tu configuración
+fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura
 ```
 
 `connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
 
 Los límites de gasto y los modelos que trae la configuración son de ejemplo: revisalos antes de usarlos.
+
+### Docker
+
+El código de tus repos y los cambios que escriban los agentes van a correr siempre en un contenedor descartable, sin acceso a tus archivos, tus credenciales ni la red. Para eso hace falta [Docker](https://docs.docker.com/get-started/get-docker/):
+
+- **Linux:** Docker Engine.
+- **Windows:** Docker Desktop y WSL. Si falta WSL, ejecutá `wsl --install --no-distribution` como administrador y reiniciá.
+- **Mac:** Docker Desktop.
+
+Docker Desktop requiere una suscripción paga en empresas grandes: revisá [sus condiciones](https://docs.docker.com/subscription/desktop-license/). `fragua init` y `fragua connect` funcionan sin Docker.
 
 ### Repos privados
 
@@ -42,6 +53,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | :--- | :--- |
 | `fragua init` | Crea tu configuración |
 | `fragua connect owner/repo` | Conecta un repo o actualiza su copia |
+| `fragua doctor` | Comprueba Docker y el aislamiento |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
 | `fragua mode status` | Muestra el kill switch y el modo de cada repo |
