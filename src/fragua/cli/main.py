@@ -4,8 +4,10 @@ import io
 import os
 import re
 import sys
+import time
 import uuid
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
@@ -15,8 +17,11 @@ import httpx
 import typer
 
 from fragua.budget.entries import JsonlBudgetLedger
+from fragua.budget.guard import BudgetGuard, WarningLog
 from fragua.budget.policy import Scope, evaluate
 from fragua.clock import utc_now
+from fragua.coder.agent import Coder, Status, Task
+from fragua.coder.propose import Project, propose
 from fragua.config.loader import (
     DirectoryTree,
     load_candidate,
@@ -25,8 +30,8 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
-from fragua.config.models import Stack
-from fragua.connect import RepoSource, discard, prepare, register, require_config
+from fragua.config.models import RepoEntry, RoutingRulesFile, Stack
+from fragua.connect import RepoSource, discard, prepare, register, require_config, update_source
 from fragua.detect import Detection
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
@@ -39,16 +44,19 @@ from fragua.github import (
     HttpGitHub,
     clone_url,
     git_credentials,
+    parse_issue,
     parse_repo_name,
 )
 from fragua.gitio import git
 from fragua.home import default_home
 from fragua.llm.claude import ClaudeProvider
-from fragua.llm.messages import ModelRequest, UserMessage
-from fragua.llm.router import provider_for, route_for
+from fragua.llm.messages import ModelProvider, ModelRequest, UserMessage
+from fragua.llm.router import ModelRouter, provider_for, route_for
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
-from fragua.obs.trace import JsonlTraceSink, RunContext, read_traces
+from fragua.obs.events import TraceEvent
+from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
+from fragua.proposals import Proposal, printable, render, save
 from fragua.sandbox import Limits, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.workspace import open_workspace
@@ -110,6 +118,9 @@ class State:
     @property
     def drills(self) -> DrillLog:
         return DrillLog(self.root / "drills.jsonl")
+
+
+_DIFF_LINES = 200
 
 
 def _warn(message: str) -> None:
@@ -217,6 +228,20 @@ def connect_repo(
     typer.echo("Para comprobar si tu máquina puede correr sus tests: fragua doctor")
 
 
+def _connected(entry: RepoEntry) -> tuple[Path, str]:
+    """Copia del código y comando de tests de un repo ya conectado."""
+    source = default_home().source_of(entry.name)
+    if entry.test_command is None or not source.is_dir():
+        raise FraguaError(f"falta completar la conexión: ejecutá `fragua connect {entry.name}`")
+    return source, entry.test_command
+
+
+def _prepare_docker(entry: RepoEntry) -> None:
+    check_docker()
+    for stack in {Stack.PYTHON, entry.stack}:
+        ensure_image(stack, _announce_build)
+
+
 @app.command("test")
 def run_repo_tests(
     *,
@@ -230,12 +255,8 @@ def run_repo_tests(
     """Corre los tests de un repo conectado, aislados de tu máquina."""
     pinned = load_pinned(config_repo, config_ref)
     entry = pinned.config.repo(parse_repo_name(repo))
-    source = default_home().source_of(entry.name)
-    if entry.test_command is None or not source.is_dir():
-        raise FraguaError(f"falta completar la conexión: ejecutá `fragua connect {entry.name}`")
-    check_docker()
-    for stack in {Stack.PYTHON, entry.stack}:
-        ensure_image(stack, _announce_build)
+    source, command = _connected(entry)
+    _prepare_docker(entry)
     run = RunContext(
         sink=JsonlTraceSink(state_dir / "traces", instance_id),
         clock=utc_now,
@@ -252,7 +273,6 @@ def run_repo_tests(
 
     commit = git(source, "rev-parse", "HEAD").strip()
     typer.echo(f"Instalando las dependencias de {entry.name} ({commit[:7]})…")
-    command = entry.test_command
     limits = Limits(lifetime_seconds=3600 + timeout * 60)
     folder = entry.name.split("/")[1]
     with open_workspace(
@@ -285,18 +305,165 @@ def config_show(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
         typer.echo(f"{repo.name}: modo {repo.mode}, stack {repo.stack}")
 
 
+def _providers() -> Mapping[str, ModelProvider]:
+    return {"anthropic": ClaudeProvider()}
+
+
+def _check_model(rules: RoutingRulesFile, providers: Mapping[str, ModelProvider], role: str) -> str:
+    """Contar tokens es gratis y exige una credencial válida y acceso al modelo."""
+    route, entry = route_for(rules, role)
+    hello = (UserMessage(("Hola",)),)
+    provider_for(providers, entry).count_tokens(
+        ModelRequest(route.model, "", hello, (), 1, route.effort, cache=False)
+    )
+    return route.model
+
+
+@dataclass
+class _Progress:
+    """Guarda la traza y va contando en la terminal lo que hace el agente."""
+
+    sink: TraceSink
+    notices: list[str] = field(default_factory=list[str])
+
+    def emit(self, fields: Mapping[str, object]) -> TraceEvent:
+        event = self.sink.emit(fields)
+        match event.event:
+            case "tool_call":
+                target = " ".join(str(event.data["target"]).split())[:90]
+                typer.echo(f"  {event.data['tool']} {printable(target)}".rstrip())
+            case "verification" if event.data["result"] == "failed":
+                typer.echo("  La verificación falló.")
+            case "injection_suspected":
+                self._notice(
+                    "Un texto que leyó el Coder parece contener órdenes dirigidas a la IA "
+                    f"({printable(str(event.data['origin']))}). Revisá el cambio con más cuidado"
+                )
+            case "permission_denied":
+                self._notice("El Coder pidió una herramienta que no tiene permitida")
+            case "egress_blocked":
+                destination = printable(str(event.data["destination"]))
+                self._notice(f"Se bloqueó una conexión durante la instalación: {destination}")
+            case _:
+                pass
+        return event
+
+    def _notice(self, text: str) -> None:
+        if text not in self.notices:
+            self.notices.append(text)
+
+    def notify(self, message: str) -> None:
+        typer.echo(message)
+
+
+class _KeepLocal:
+    """Al agotarse el presupuesto no se avisa en GitHub: `try` no escribe nada ahí."""
+
+    def pause(self, run: RunContext, reason: str) -> None: ...
+
+
+@app.command("try")
+def try_issue(
+    *,
+    issue: Annotated[str, typer.Argument(help="owner/repo#12, o la dirección del issue")],
+    timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef = None,
+    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    state_dir: StateDir,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+) -> None:
+    """Propone un cambio para un issue y lo prueba. No modifica nada en GitHub."""
+    name, number = parse_issue(issue)
+    pinned = load_pinned(config_repo, config_ref)
+    entry = pinned.config.repo(name)
+    source, command = _connected(entry)
+    switch = _switch(State(state_dir), config_repo, live_branch, remote)
+    switch.ensure_inactive()
+
+    # Primero lo que puede fallar rápido y gratis.
+    ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
+    scope = Scope(entry.name, instance_id, number)
+    levels = evaluate(
+        ledger.entries(), pinned.config.policies.budget, entry, scope, utc_now()
+    ).levels
+    remaining = min(level.remaining for level in levels)
+    if remaining <= 0:
+        raise FraguaError(
+            f"no queda presupuesto: mirá `fragua budget status --repo {entry.name} "
+            f"--issue {number}`"
+        )
+    providers = _providers()
+    _check_model(pinned.config.routing, providers, "coder")
+    token = os.environ.get(TOKEN_VARIABLE) or None
+    with httpx.Client(timeout=30) as client:
+        found = HttpGitHub(client, token).issue(entry.name, number)
+    typer.echo(f"{entry.name}#{number}: {printable(found.title)}")
+    if found.closed:
+        typer.echo("Aviso: el issue está cerrado.")
+    typer.echo(f"Gasto máximo de esta corrida: {remaining:.2f} USD, según tus límites.")
+    _prepare_docker(entry)
+    commit = update_source(source, clone_url(entry.name), entry.base_branch, git_credentials(token))
+
+    progress = _Progress(JsonlTraceSink(state_dir / "traces", instance_id))
+    run = RunContext(
+        sink=progress,
+        clock=utc_now,
+        instance_id=instance_id,
+        config_sha=pinned.sha,
+        run_id=f"try-{uuid.uuid4().hex[:12]}",
+        role="coder",
+        repo=entry.name,
+        issue=number,
+    )
+    guard = BudgetGuard(
+        pinned.config, ledger, WarningLog(state_dir / "budget-warnings"), progress, _KeepLocal()
+    )
+    started = time.monotonic()
+    outcome = propose(
+        run,
+        Coder(
+            ModelRouter(pinned.config.routing, providers, guard),
+            pinned.config.policies.coder,
+            switch.ensure_inactive,
+        ),
+        Project(entry.stack, source, commit, entry.name.split("/")[1], timeout * 60),
+        Task(found.title, found.body, f"issue #{number}", command),
+        pinned.config.routing.roles["coder"].tools,
+        progress.notify,
+    )
+    proposal = Proposal(
+        repo=entry.name,
+        issue=found,
+        commit=commit,
+        outcome=outcome,
+        cost_usd=sum((e.cost_usd for e in ledger.entries() if e.run_id == run.run_id), Decimal(0)),
+        seconds=time.monotonic() - started,
+        notices=tuple(progress.notices),
+    )
+    saved = save(default_home().proposals, run.run_id, proposal)
+    typer.echo(f"\n{render(proposal)}")
+    if saved.diff:
+        lines = printable(outcome.diff).splitlines()
+        typer.echo("\n".join(lines[:_DIFF_LINES]))
+        if len(lines) > _DIFF_LINES:
+            typer.echo(f"[y {len(lines) - _DIFF_LINES} líneas más en el archivo]")
+        typer.echo(f"\nCambio:  {saved.diff}")
+        typer.echo(f'Para probarlo, en tu carpeta del proyecto: git apply "{saved.diff}"')
+    typer.echo(f"Informe: {saved.report}")
+    typer.echo("No se modificó nada en GitHub.")
+    if outcome.status is not Status.SOLVED:
+        raise typer.Exit(1)
+
+
 @model_app.command("check")
 def model_check(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
     """Comprueba la credencial y el modelo de cada rol, sin gastar."""
     rules = load_pinned(config_repo, config_ref).config.routing
-    providers = {"anthropic": ClaudeProvider()}
+    providers = _providers()
     for role in sorted(rules.roles):
-        route, entry = route_for(rules, role)
-        hello = (UserMessage(("Hola",)),)
-        provider_for(providers, entry).count_tokens(
-            ModelRequest(route.model, "", hello, (), 1, route.effort, cache=False)
-        )
-        typer.echo(f"OK    {role}: {route.model}")
+        typer.echo(f"OK    {role}: {_check_model(rules, providers, role)}")
 
 
 @mode_app.command("kill")

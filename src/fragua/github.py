@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from typing import Final, Protocol
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from fragua.config.models import RepoName
 from fragua.errors import FraguaError
 
 API: Final = "https://api.github.com"
+_MAX_COMMENTS: Final = 100
+_MAX_BODY: Final = 60_000
 TOKEN_VARIABLE: Final = "FRAGUA_GITHUB_TOKEN"  # noqa: S105 - es el nombre de la variable
 
 
@@ -26,8 +28,34 @@ class RepoInfo(BaseModel):
     archived: bool
 
 
+@dataclass(frozen=True)
+class Issue:
+    number: int
+    title: str
+    body: str
+    """Descripción y comentarios."""
+    closed: bool
+
+
 class GitHubReader(Protocol):
     def repo(self, name: str) -> RepoInfo: ...
+
+
+class _User(BaseModel):
+    login: str
+
+
+class _IssueData(BaseModel):
+    title: str
+    body: str | None
+    state: str
+    comments: int
+    pull_request: dict[str, object] | None = None
+
+
+class _Comment(BaseModel):
+    user: _User | None
+    body: str | None
 
 
 def parse_repo_name(text: str) -> str:
@@ -39,12 +67,41 @@ def parse_repo_name(text: str) -> str:
     return name
 
 
+def parse_issue(text: str) -> tuple[str, int]:
+    """Acepta `owner/repo#12` o la dirección del issue en GitHub."""
+    match = re.fullmatch(r"(.+?)(?:#|/issues/)([1-9][0-9]{0,9})/?(?:[?#].*)?", text.strip())
+    if match is None:
+        raise GitHubError(f"`{text}` no es un issue: se espera owner/repo#12")
+    return parse_repo_name(match[1]), int(match[2])
+
+
 @dataclass(frozen=True)
 class HttpGitHub:
     client: httpx.Client
     token: str | None = None
 
     def repo(self, name: str) -> RepoInfo:
+        return self._get(TypeAdapter(RepoInfo), name)
+
+    def issue(self, name: str, number: int) -> Issue:
+        path = f"/issues/{number}"
+        data = self._get(TypeAdapter(_IssueData), name, path)
+        if data.pull_request is not None:
+            raise GitHubError(f"{name}#{number} es un pull request, no un issue")
+        parts = [data.body or ""]
+        if data.comments:
+            adapter = TypeAdapter(list[_Comment])
+            comments = self._get(adapter, name, f"{path}/comments?per_page={_MAX_COMMENTS}")
+            parts += [
+                f"Comentario de {item.user.login if item.user else 'usuario borrado'}:\n{item.body}"
+                for item in comments
+            ]
+        body = "\n\n".join(part for part in parts if part).replace("\r\n", "\n")
+        if len(body) > _MAX_BODY or data.comments > _MAX_COMMENTS:
+            body = f"{body[:_MAX_BODY]}\n[la conversación sigue, pero es demasiado larga]"
+        return Issue(number, data.title, body, data.state == "closed")
+
+    def _get[T](self, adapter: TypeAdapter[T], name: str, path: str = "") -> T:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -54,19 +111,24 @@ class HttpGitHub:
             headers["Authorization"] = f"Bearer {self.token}"
         try:
             response = self.client.get(
-                f"{API}/repos/{name}", headers=headers, follow_redirects=True
+                f"{API}/repos/{name}{path}", headers=headers, follow_redirects=True
             )
         except httpx.HTTPError as exc:
             raise GitHubError(f"no se pudo consultar GitHub: {type(exc).__name__}") from exc
         if response.status_code != 200:
-            raise GitHubError(self._explain(name, response))
+            raise GitHubError(self._explain(name, path, response))
         try:
-            return RepoInfo.model_validate_json(response.content)
+            return adapter.validate_json(response.content)
         except ValidationError as exc:
             raise GitHubError("GitHub devolvió una respuesta inesperada") from exc
 
-    def _explain(self, name: str, response: httpx.Response) -> str:
+    def _explain(self, name: str, path: str, response: httpx.Response) -> str:
         match response.status_code:
+            case 404 | 410 if path:
+                number = path.split("/")[2]
+                return f"`{name}` no tiene un issue #{number}, o es privado y falta un token" + (
+                    " con permiso de lectura sobre Issues" if self.token else ""
+                )
             case 401:
                 return f"GitHub rechazó el token de {TOKEN_VARIABLE}: venció o es incorrecto"
             case 404 if self.token:
