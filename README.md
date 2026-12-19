@@ -99,6 +99,7 @@ fragua evals measure --max-usd 5              # los 20; los ya hechos no se repi
 - **Cuenta como resuelto** si pasa los tests del proyecto y además otros que el modelo no ve.
 - **`--max-usd` es el tope de toda la medición.** Los límites de tu configuración también valen. Si el modelo es gratuito, no hace falta.
 - **Si se corta** por la cuota del proveedor, la conexión o Ctrl+C, repetí el mismo comando: sigue desde el último issue terminado.
+- **Si avanza lento,** la pantalla dice si el proveedor frenó los pedidos o si el modelo tarda en responder.
 - **Para comparar modelos,** elegí otro con `fragua model use` y medí de nuevo. Cada medición se guarda aparte, en `~/.fragua/measurements/`, con su informe y los cambios propuestos.
 
 Los issues de ejemplo son chicos: sirven para comparar modelos, no para saber cuántos resolvería en tu repo. Para eso, pasá tus propios casos con `--dataset`.

@@ -22,6 +22,7 @@ from fragua.llm.messages import (
     ModelError,
     ModelInterrupted,
     ModelRequest,
+    OnWait,
     Reply,
     Tool,
     ToolCall,
@@ -29,6 +30,7 @@ from fragua.llm.messages import (
     ToolResults,
     Usage,
     UserMessage,
+    ignore_wait,
 )
 from fragua.llm.router import ModelRouter, RoutingError
 from fragua.llm.untrusted import NOTICE, Untrusted
@@ -68,14 +70,17 @@ class ScriptedProvider:
     replies: list[Reply | ModelError]
     tokens: int = 100
     requests: list[ModelRequest] = field(default_factory=list[ModelRequest])
+    on_call: Callable[[OnWait], None] | None = None
 
     def check(self, model: str) -> None: ...
 
     def count_tokens(self, request: ModelRequest) -> int:
         return self.tokens
 
-    def complete(self, request: ModelRequest) -> Reply:
+    def complete(self, request: ModelRequest, on_wait: OnWait = ignore_wait) -> Reply:
         self.requests.append(request)
+        if self.on_call:
+            self.on_call(on_wait)
         reply = self.replies.pop(0)
         if isinstance(reply, ModelError):
             raise reply
@@ -115,6 +120,27 @@ def done(text: str = "listo", usage: Usage | None = None) -> Reply:
 
 
 # --- Router
+
+
+def test_slow_replies_are_told_apart_from_waits(
+    world: World, sink: MemoryTraceSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = iter([100.0, 165.0])
+    monkeypatch.setattr("fragua.llm.router.time.monotonic", lambda: next(now))
+
+    def wait_twice(on_wait: OnWait) -> None:
+        on_wait(5, "límite de uso")
+        on_wait(10, "error 503")
+
+    provider = ScriptedProvider([done()], on_call=wait_twice)
+    world.router(provider).call(world.run, "s", [UserMessage(("hola",))])
+    waits = [e.data for e in sink.events if e.event == "model_wait"]
+    assert waits == [
+        {"seconds": 5, "reason": "límite de uso"},
+        {"seconds": 10, "reason": "error 503"},
+    ]
+    (answered,) = [e for e in sink.events if e.event == "model_answered"]
+    assert (answered.model, answered.data) == ("m", {"seconds": 50, "waited": 15})
 
 
 @pytest.mark.scenario("RTR-001-S1")
@@ -580,8 +606,15 @@ def test_rate_limit_is_waited_out(gemini_key: None) -> None:
         return httpx.Response(429, headers=headers, json=[{"error": {"message": "cuota diaria"}}])
 
     server = Server([busy(**{"retry-after": "7"}), busy(), completion({"content": "ok"})])
-    assert server.provider().complete(request()).text == "ok"
+    notices: list[tuple[float, str]] = []
+
+    def note(seconds: float, reason: str) -> None:
+        notices.append((seconds, reason))
+
+    reply = server.provider().complete(request(), note)
+    assert reply.text == "ok"
     assert server.waits == [7, 10]
+    assert notices == [(7, "límite de uso"), (10, "límite de uso")]
     # Una espera larga es una cuota agotada.
     server = Server([busy(**{"retry-after": "3600"})])
     with pytest.raises(
@@ -590,9 +623,11 @@ def test_rate_limit_is_waited_out(gemini_key: None) -> None:
         server.provider().complete(request())
     assert (server.waits, caught.value.usage) == ([], None)
     server = Server([httpx.Response(status) for status in (500, 502, 504, 529, 500)])
+    notices.clear()
     with pytest.raises(ModelInterrupted, match="tiene problemas"):
-        server.provider().complete(request())
+        server.provider().complete(request(), note)
     assert server.waits == [5, 10, 20, 40]
+    assert [reason for _, reason in notices] == [f"error {n}" for n in (500, 502, 504, 529)]
     server = Server([busy() for _ in range(5)])
     with pytest.raises(ModelInterrupted, match="límite de uso"):
         server.provider().complete(request())
