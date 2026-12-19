@@ -1,6 +1,7 @@
 """CLI `fragua`."""
 
 import io
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
+import httpx
 import typer
 
 from fragua.budget.entries import JsonlBudgetLedger
@@ -22,13 +24,24 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
+from fragua.config.models import Stack
+from fragua.connect import RepoSource, discard, prepare, register, require_config
+from fragua.detect import Detection
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
 from fragua.evals.gate import compare, require_gate, revoke_gate, save_gate
 from fragua.evals.golden import HostCommandRunner
 from fragua.evals.report import load_report, run_evals, save_report, to_markdown
+from fragua.github import (
+    TOKEN_VARIABLE,
+    HttpGitHub,
+    clone_url,
+    git_credentials,
+    parse_repo_name,
+)
 from fragua.gitio import git
+from fragua.home import default_home
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.trace import read_traces
@@ -45,12 +58,24 @@ app.add_typer(budget_app, name="budget")
 app.add_typer(evals_app, name="evals")
 
 StateDir = Annotated[
-    Path, typer.Option(envvar="FRAGUA_STATE_DIR", help="Estado que comparten las instancias")
+    Path,
+    typer.Option(
+        envvar="FRAGUA_STATE_DIR",
+        default_factory=lambda: default_home().state,
+        help="Estado que comparten las instancias",
+    ),
 ]
 ConfigRepo = Annotated[
-    Path, typer.Option(envvar="FRAGUA_CONFIG_REPO", help="Clon de fragua-config")
+    Path,
+    typer.Option(
+        envvar="FRAGUA_CONFIG_REPO",
+        default_factory=lambda: default_home().config,
+        help="Carpeta de tu configuración",
+    ),
 ]
-ConfigRef = Annotated[str, typer.Option(help="Tag de fragua-config")]
+ConfigRef = Annotated[
+    str | None, typer.Option(help="Tag de la configuración; sin él, el último commit")
+]
 LiveBranch = Annotated[
     str, typer.Option(envvar="FRAGUA_CONFIG_BRANCH", help="Rama del kill switch")
 ]
@@ -58,10 +83,12 @@ Remote = Annotated[
     str | None,
     typer.Option(envvar="FRAGUA_CONFIG_REMOTE", help="Remoto del que leer el flag (ej. origin)"),
 ]
-Reports = Annotated[Path, typer.Option(help="Carpeta de reportes")]
-
-DEFAULT_STATE = Path("fragua-state")
-DEFAULT_REPORTS = Path("eval-reports")
+Reports = Annotated[
+    Path,
+    typer.Option(
+        default_factory=lambda: default_home().eval_reports, help="Carpeta de los reportes"
+    ),
+]
 
 
 @dataclass(frozen=True)
@@ -86,12 +113,77 @@ def _switch(state: State, repo: Path, branch: str, remote: str | None) -> KillSw
 
 
 @app.command("init")
-def init(target: Annotated[Path, typer.Argument(help="Carpeta nueva")]) -> None:
-    """Crea tu `fragua-config`: repos, límites de gasto, modelos y modos."""
+def init(
+    target: Annotated[
+        Path, typer.Argument(default_factory=lambda: default_home().config, help="Carpeta nueva")
+    ],
+) -> None:
+    """Crea tu configuración: repos, límites de gasto, modelos y modos."""
     create_config(target)
     typer.echo(f"Configuración creada en {target}.")
-    typer.echo("Completá repos.yaml, global_policies.yaml y routing_rules.yaml; después:")
-    typer.echo(f"  fragua config validate {target}")
+    typer.echo("Los límites de gasto y los modelos son de ejemplo: revisalos antes de usarlos.")
+
+
+def _choose(
+    detections: tuple[Detection, ...], stack: Stack | None, command: str | None, yes: bool
+) -> tuple[Stack, str]:
+    """Combina lo detectado con lo que pidió el usuario; pregunta solo lo que falta."""
+    matching = [d for d in detections if stack is None or d.stack is stack]
+    if stack is None:
+        if not matching:
+            raise FraguaError(
+                "no se reconoció el stack: por ahora Fragua trabaja con Python y Node. "
+                "Si es uno de ellos, indicalo con --stack"
+            )
+        if len(matching) > 1:
+            names = " y ".join(d.stack for d in matching)
+            raise FraguaError(f"el repo usa {names}: elegí uno con --stack")
+        stack = matching[0].stack
+    detected = matching[0] if matching else None
+    if command is None and detected and detected.test_command:
+        typer.echo(f"Stack: {stack}. Tests: `{detected.test_command}` ({detected.reason}).")
+        command = detected.test_command
+        if not yes:
+            command = typer.prompt("Comando para correr los tests", default=command)
+    elif command is None:
+        reason = detected.reason if detected else "no se detectó cómo se prueba"
+        if yes:
+            raise FraguaError(f"{reason}. Indicá el comando con --test-command")
+        typer.echo(f"Stack: {stack}. {reason}.")
+        command = typer.prompt("Comando para correr los tests")
+    command = (command or "").strip()
+    if not command:
+        raise FraguaError("el comando de tests no puede estar vacío")
+    return stack, command
+
+
+@app.command("connect")
+def connect_repo(
+    repo: Annotated[str, typer.Argument(help="owner/repo, o su dirección en GitHub")],
+    stack: Annotated[Stack | None, typer.Option(help="Si no se detecta bien")] = None,
+    test_command: Annotated[str | None, typer.Option(help="Comando para correr los tests")] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Aceptar lo detectado sin preguntar")] = False,
+) -> None:
+    """Conecta un repo de GitHub, solo para lectura."""
+    home = default_home()
+    require_config(home)
+    name = parse_repo_name(repo)
+    token = os.environ.get(TOKEN_VARIABLE) or None
+    typer.echo(f"Bajando una copia de {name}…")
+    with httpx.Client(timeout=30) as client:
+        candidate = prepare(
+            name, home, HttpGitHub(client, token), RepoSource(clone_url, git_credentials(token))
+        )
+    try:
+        chosen = _choose(candidate.detections, stack, test_command, yes)
+        entry = register(home, candidate.info, *chosen)
+    except BaseException:
+        discard(home, candidate)
+        raise
+    typer.echo(f"{entry.name} conectado en modo {entry.mode}. No se modificó nada en GitHub.")
+    typer.echo(f"  Rama base: {entry.base_branch}")
+    typer.echo(f"  Tests: {entry.test_command}")
+    typer.echo(f"  Copia del código: {candidate.path}")
 
 
 @config_app.command("validate")
@@ -102,8 +194,8 @@ def config_validate(path: Annotated[Path, typer.Argument(help="Árbol de fragua-
 
 
 @config_app.command("show")
-def config_show(config_repo: ConfigRepo, config_ref: ConfigRef) -> None:
-    """Carga la configuración de un tag, igual que una instancia al arrancar."""
+def config_show(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
+    """Muestra la configuración que usaría Fragua al arrancar."""
     pinned = load_pinned(config_repo, config_ref)
     typer.echo(f"{pinned.ref} → {pinned.sha}")
     for repo in pinned.config.repos.repos:
@@ -112,8 +204,9 @@ def config_show(config_repo: ConfigRepo, config_ref: ConfigRef) -> None:
 
 @mode_app.command("kill")
 def mode_kill(
+    *,
     reason: Annotated[str, typer.Option(help="Motivo")] = "activado por el operador",
-    state_dir: StateDir = DEFAULT_STATE,
+    state_dir: StateDir,
 ) -> None:
     """Detiene toda escritura de las instancias que comparten este directorio de estado."""
     State(state_dir).override.engage(reason, utc_now())
@@ -123,7 +216,7 @@ def mode_kill(
 @mode_app.command("resume")
 def mode_resume(
     config_repo: ConfigRepo,
-    state_dir: StateDir = DEFAULT_STATE,
+    state_dir: StateDir,
     live_branch: LiveBranch = "main",
     remote: Remote = None,
 ) -> None:
@@ -136,9 +229,10 @@ def mode_resume(
 
 @mode_app.command("status")
 def mode_status(
+    *,
     config_repo: ConfigRepo,
-    config_ref: ConfigRef,
-    state_dir: StateDir = DEFAULT_STATE,
+    config_ref: ConfigRef = None,
+    state_dir: StateDir,
     live_branch: LiveBranch = "main",
     remote: Remote = None,
 ) -> None:
@@ -153,7 +247,7 @@ def mode_status(
 @mode_app.command("drill")
 def mode_drill(
     config_repo: ConfigRepo,
-    state_dir: StateDir = DEFAULT_STATE,
+    state_dir: StateDir,
     live_branch: LiveBranch = "main",
     remote: Remote = None,
     yes: Annotated[bool, typer.Option("--yes", help="No pedir confirmación")] = False,
@@ -171,12 +265,13 @@ def mode_drill(
 
 @budget_app.command("status")
 def budget_status(
+    *,
     repo: Annotated[str, typer.Option(help="owner/repo")],
     config_repo: ConfigRepo,
-    config_ref: ConfigRef,
+    config_ref: ConfigRef = None,
     issue: Annotated[int | None, typer.Option(help="Solo este issue")] = None,
     instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
-    state_dir: StateDir = DEFAULT_STATE,
+    state_dir: StateDir,
 ) -> None:
     """Gasto, límite y remanente de cada nivel."""
     config = load_pinned(config_repo, config_ref).config
@@ -202,9 +297,7 @@ def budget_status(
 
 
 @app.command("summary")
-def summary(
-    config_repo: ConfigRepo, config_ref: ConfigRef, state_dir: StateDir = DEFAULT_STATE
-) -> None:
+def summary(*, config_repo: ConfigRepo, config_ref: ConfigRef = None, state_dir: StateDir) -> None:
     """Resumen diario: costo consolidado de todas las instancias y avisos."""
     config = load_pinned(config_repo, config_ref).config
     now = utc_now()
@@ -231,12 +324,13 @@ def evals_example(target: Annotated[Path, typer.Argument(help="Carpeta nueva")])
 
 @evals_app.command("run")
 def evals_run(
+    *,
     config_repo: ConfigRepo,
     config_ref: Annotated[str, typer.Option(help="Tag o SHA completo de fragua-config")],
     dataset: Annotated[Path, typer.Option(envvar="FRAGUA_EVALS_DIR", help="Clon de fragua-evals")],
     repeat: Annotated[int | None, typer.Option(min=1, help="Por defecto, el de la config")] = None,
     agents: Annotated[str, typer.Option(help="`reference` o `paquete.modulo:fabrica`")] = REFERENCE,
-    reports: Reports = DEFAULT_REPORTS,
+    reports: Reports,
 ) -> None:
     """Corre los evals y guarda el reporte en JSON y Markdown."""
     pinned = load_candidate(config_repo, config_ref)
@@ -263,10 +357,11 @@ def evals_run(
 
 @evals_app.command("gate")
 def evals_gate(
+    *,
     config_repo: ConfigRepo,
     candidate: Annotated[str, typer.Option(help="Tag o SHA completo")],
     baseline: Annotated[str | None, typer.Option(help="Tag vigente")] = None,
-    reports: Reports = DEFAULT_REPORTS,
+    reports: Reports,
 ) -> None:
     """Compara el candidato con la línea base; falla si algún KPI empeora más que su margen."""
     candidate_sha = resolve_candidate(config_repo, candidate)
@@ -293,7 +388,7 @@ def evals_gate(
 @evals_app.command("check-gate")
 def evals_check_gate(
     sha: Annotated[str, typer.Argument(help="SHA que se quiere publicar")],
-    reports: Reports = DEFAULT_REPORTS,
+    reports: Reports,
 ) -> None:
     """Falla si ese SHA no tiene un gate exitoso."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):

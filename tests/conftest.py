@@ -5,6 +5,7 @@ import pytest
 
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.gitio import git
+from fragua.home import Home, default_home
 from fragua.scaffold import TEMPLATES
 from tests.fakes import FakeClock, MemoryTraceSink
 
@@ -28,6 +29,14 @@ def init_repo(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-q", "-b", "main")
     git(path, "config", "core.autocrlf", "false")
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Home:
+    """Ningún test toca la carpeta real del usuario."""
+    monkeypatch.setenv("FRAGUA_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("FRAGUA_GITHUB_TOKEN", raising=False)
+    return default_home()
 
 
 @pytest.fixture

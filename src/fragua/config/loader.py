@@ -128,9 +128,18 @@ def resolve_candidate(repo: Path, ref: str) -> str:
     return resolve_tag(repo, ref)
 
 
-def load_pinned(repo: Path, tag: str) -> PinnedConfig:
-    sha = resolve_tag(repo, tag)
-    return PinnedConfig(tag, sha, load_tree(GitTree(repo, sha)))
+def load_pinned(repo: Path, tag: str | None = None) -> PinnedConfig:
+    """Fija la configuración a un tag o, sin tag, al último commit."""
+    if tag is None:
+        try:
+            sha = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        except GitError as exc:
+            raise ConfigRefError(
+                f"no hay una configuración guardada en {repo}: ejecutá `fragua init`"
+            ) from exc
+    else:
+        sha = resolve_tag(repo, tag)
+    return PinnedConfig(tag or "último commit", sha, load_tree(GitTree(repo, sha)))
 
 
 def load_candidate(repo: Path, ref: str) -> PinnedConfig:

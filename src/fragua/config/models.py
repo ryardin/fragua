@@ -21,9 +21,16 @@ class Mode(StrEnum):
     NORMAL = "normal"
 
 
+class Stack(StrEnum):
+    PYTHON = "python"
+    NODE = "node"
+
+
 class RepoEntry(StrictModel):
     name: RepoName
-    stack: str
+    stack: Stack
+    test_command: Annotated[str, Field(min_length=1)] | None = None
+    """Cómo se prueba el repo. Corre en una shell de Linux, dentro del sandbox."""
     base_branch: str = "main"
     mode: Mode = Mode.PROPOSALS_ONLY
     max_parallel_issues: Annotated[int, Field(ge=1)] = 1

@@ -15,7 +15,7 @@ from typing import Protocol
 
 from fragua.evals.agents import IssueTask, Solver
 from fragua.evals.datasets import GoldenCase
-from fragua.gitio import GitError, git
+from fragua.gitio import GitError, git, remove_tree
 from fragua.obs.redact import redact_text
 
 _ENV_ALLOWLIST = frozenset(
@@ -89,18 +89,8 @@ def _checkout(case: GoldenCase, target: Path) -> None:
 def _agent_workspace(case: GoldenCase, target: Path) -> None:
     """Copia sin historial: el `.git` del clon contiene la solución de referencia."""
     _checkout(case, target)
-    _remove(target / ".git")
+    remove_tree(target / ".git")
     git(target, "init", "--quiet")
-
-
-def _remove(path: Path) -> None:
-    def make_writable_and_retry(function: object, name: str, _: BaseException) -> None:
-        # En Windows los objetos de git son de solo lectura.
-        os.chmod(name, 0o700)
-        if callable(function):
-            function(name)
-
-    shutil.rmtree(path, onexc=make_writable_and_retry)
 
 
 def run_golden_case(case: GoldenCase, solver: Solver, runner: CommandRunner) -> GoldenResult:
@@ -127,4 +117,4 @@ def run_golden_case(case: GoldenCase, solver: Solver, runner: CommandRunner) -> 
         detail = "" if acceptance.passed else acceptance.output
         return GoldenResult(case.id, True, True, acceptance.passed, detail)
     finally:
-        _remove(scratch)
+        remove_tree(scratch)

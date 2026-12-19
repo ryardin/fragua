@@ -11,7 +11,7 @@ from fragua.config.loader import DirectoryTree, load_tree
 from fragua.config.models import StrictModel
 from fragua.errors import FraguaError
 from fragua.evals.datasets import load_dataset
-from fragua.gitio import git
+from fragua.gitio import commit, git
 
 TEMPLATES: Final = Path(__file__).parent / "templates"
 EXAMPLE_REPO: Final = "fragua-example/tienda"
@@ -32,11 +32,12 @@ def _require_empty(target: Path) -> None:
 
 
 def create_config(target: Path) -> None:
-    """Copia la plantilla de `fragua-config` y la deja como repo git, sin commitear."""
+    """Copia la plantilla de `fragua-config` y guarda la primera versión en un repo git."""
     _require_empty(target)
     shutil.copytree(TEMPLATES / "fragua-config", target, dirs_exist_ok=True)
     load_tree(DirectoryTree(target))
     git(target, "init", "--quiet", "--initial-branch=main")
+    commit(target, "Configuración inicial")
 
 
 def _commit(repo: Path, message: str) -> str:

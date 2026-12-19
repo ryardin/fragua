@@ -1,0 +1,349 @@
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from fragua.cli import main as cli
+from fragua.config.loader import load_pinned
+from fragua.config.models import Mode, Stack
+from fragua.connect import RepoSource, prepare, register
+from fragua.detect import Detection, detect
+from fragua.errors import FraguaError
+from fragua.github import (
+    GitHubError,
+    HttpGitHub,
+    RepoInfo,
+    clone_url,
+    git_credentials,
+    parse_repo_name,
+)
+from fragua.gitio import git
+from fragua.home import Home
+from fragua.scaffold import create_config
+from tests.conftest import commit_all, init_repo
+from tests.helpers import replace_in
+
+TOKEN = "github_pat_de_prueba"
+
+
+@dataclass(frozen=True)
+class MemoryFiles:
+    files: Mapping[str, str]
+
+    def paths(self) -> frozenset[str]:
+        return frozenset(self.files)
+
+    def read(self, path: str) -> str:
+        return self.files[path]
+
+
+@dataclass(frozen=True)
+class FakeGitHub:
+    info: RepoInfo
+
+    def repo(self, name: str) -> RepoInfo:
+        return self.info
+
+
+def make_info(archived: bool = False) -> RepoInfo:
+    return RepoInfo(full_name="Org/Tienda", default_branch="main", private=False, archived=archived)
+
+
+@pytest.fixture
+def remote(tmp_path: Path) -> Path:
+    """Repo de un cliente, con un hook y un test que delatarían cualquier ejecución."""
+    root = tmp_path / "remoto"
+    init_repo(root)
+    (root / "pyproject.toml").write_text('dependencies = ["pytest"]\n', encoding="utf-8")
+    (root / "conftest.py").write_text("raise SystemExit('se ejecutó')\n", encoding="utf-8")
+    commit_all(root)
+    return root
+
+
+@pytest.fixture
+def source(remote: Path) -> RepoSource:
+    return RepoSource(lambda name: str(remote), git_credentials(None))
+
+
+@pytest.fixture
+def ready(home: Home) -> Home:
+    create_config(home.config)
+    return home
+
+
+@pytest.mark.scenario("CON-001-S1")
+def test_connected_repo_lives_in_the_user_folder(
+    ready: Home, remote: Path, source: RepoSource
+) -> None:
+    candidate = prepare("org/tienda", ready, FakeGitHub(make_info()), source)
+    entry = register(ready, candidate.info, Stack.PYTHON, "python -m pytest")
+    assert candidate.path == ready.root / "repos" / "org__tienda" / "source.git"
+    head = git(remote, "rev-parse", "HEAD")
+    assert git(candidate.path, "rev-parse", "HEAD") == head
+    assert (entry.name, entry.mode, entry.base_branch) == (
+        "Org/Tienda",
+        Mode.PROPOSALS_ONLY,
+        "main",
+    )
+    assert load_pinned(ready.config).config.repo("org/tienda") == entry
+    assert not git(remote, "status", "--porcelain")
+
+
+@pytest.mark.scenario("CON-001-S2")
+def test_reconnecting_updates_the_copy_and_keeps_user_settings(
+    ready: Home, remote: Path, source: RepoSource
+) -> None:
+    github = FakeGitHub(make_info())
+    register(ready, prepare("org/tienda", ready, github, source).info, Stack.PYTHON, "viejo")
+    repos = ready.config / "repos.yaml"
+    with repos.open("a", encoding="utf-8") as handle:
+        handle.write("    daily_budget_usd: 7 # mi límite\n")
+    with pytest.raises(FraguaError, match="sin commitear"):
+        register(ready, make_info(), Stack.PYTHON, "nuevo")
+    commit_all(ready.config)
+
+    (remote / "nuevo.txt").write_text("x", encoding="utf-8")
+    head = commit_all(remote)
+    candidate = prepare("org/tienda", ready, github, source)
+    entry = register(ready, candidate.info, Stack.PYTHON, "nuevo")
+    assert git(candidate.path, "rev-parse", "HEAD").strip() == head
+    assert [path.name for path in candidate.path.parent.iterdir()] == ["source.git"]
+    assert (entry.test_command, entry.daily_budget_usd) == ("nuevo", 7)
+    assert "# mi límite" in repos.read_text("utf-8")
+    assert len(load_pinned(ready.config).config.repos.repos) == 1
+
+
+def test_second_repo_is_added_and_comments_survive(ready: Home) -> None:
+    register(ready, make_info(), Stack.PYTHON, "a")
+    other = make_info().model_copy(update={"full_name": "org/otro"})
+    register(ready, other, Stack.NODE, "npm test")
+    config = load_pinned(ready.config).config
+    assert [repo.name for repo in config.repos.repos] == ["Org/Tienda", "org/otro"]
+    assert "solo-propuestas" in (ready.config / "repos.yaml").read_text("utf-8")
+    before = git(ready.config, "rev-parse", "HEAD")
+    register(ready, other, Stack.NODE, "npm test")
+    assert git(ready.config, "rev-parse", "HEAD") == before
+
+
+def test_register_only_saves_its_own_file(ready: Home) -> None:
+    replace_in(ready.config / "modes.yaml", "drill_max_age_days: 31", "drill_max_age_days: 15")
+    register(ready, make_info(), Stack.PYTHON, "a")
+    assert load_pinned(ready.config).config.modes.drill_max_age_days == 31
+    assert "modes.yaml" in git(ready.config, "status", "--porcelain")
+
+
+def test_failed_registration_restores_the_file(ready: Home) -> None:
+    before = (ready.config / "repos.yaml").read_bytes()
+    with pytest.raises(FraguaError):
+        register(ready, make_info(), Stack.PYTHON, "")
+    assert (ready.config / "repos.yaml").read_bytes() == before
+
+
+@pytest.mark.scenario("CON-002-S1")
+def test_failed_download_keeps_the_previous_copy(
+    ready: Home, source: RepoSource, tmp_path: Path
+) -> None:
+    github = FakeGitHub(make_info())
+    path = prepare("org/tienda", ready, github, source).path
+    broken = RepoSource(lambda name: str(tmp_path / "no-existe"), {})
+    with pytest.raises(FraguaError, match="no se pudo bajar"):
+        prepare("org/tienda", ready, github, broken)
+    assert git(path, "rev-parse", "HEAD")
+    assert [item.name for item in path.parent.iterdir()] == ["source.git"]
+
+
+def test_archived_repo_is_refused(ready: Home, source: RepoSource) -> None:
+    with pytest.raises(FraguaError, match="archivado"):
+        prepare("org/tienda", ready, FakeGitHub(make_info(archived=True)), source)
+    assert not (ready.root / "repos").exists()
+
+
+NODE = json.dumps({"scripts": {"test": "vitest"}})
+EMPTY_NODE = json.dumps({"scripts": {"test": 'echo "Error: no test specified" && exit 1'}})
+
+
+@pytest.mark.scenario("CON-003-S1")
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"pyproject.toml": '"pytest>=8"'}, (Stack.PYTHON, "python -m pytest")),
+        (
+            {"pyproject.toml": "", "uv.lock": "", "tests/conftest.py": ""},
+            (Stack.PYTHON, "uv run python -m pytest"),
+        ),
+        (
+            {"setup.py": "", "poetry.lock": "", "pytest.ini": ""},
+            (Stack.PYTHON, "poetry run python -m pytest"),
+        ),
+        (
+            {"setup.py": "", "requirements/dev.txt": "pytest==8.0"},
+            (Stack.PYTHON, "python -m pytest"),
+        ),
+        ({"setup.py": "", "tests/test_a.py": ""}, (Stack.PYTHON, "python -m unittest")),
+        ({"setup.py": ""}, (Stack.PYTHON, None)),
+        ({"package.json": NODE}, (Stack.NODE, "npm test")),
+        ({"package.json": NODE, "pnpm-lock.yaml": ""}, (Stack.NODE, "pnpm test")),
+        ({"package.json": NODE, "yarn.lock": ""}, (Stack.NODE, "yarn test")),
+        ({"package.json": EMPTY_NODE}, (Stack.NODE, None)),
+        ({"package.json": "{"}, (Stack.NODE, None)),
+        ({"package.json": "[]"}, (Stack.NODE, None)),
+        (
+            {"package.json": NODE, "scripts/verify.sh": ""},
+            (Stack.NODE, "bash scripts/verify.sh"),
+        ),
+    ],
+)
+def test_detection(files: dict[str, str], expected: tuple[Stack, str | None]) -> None:
+    (found,) = detect(MemoryFiles(files))
+    assert (found.stack, found.test_command) == expected
+    assert found.reason
+
+
+def test_detection_of_none_or_both_stacks() -> None:
+    assert detect(MemoryFiles({"main.go": "", "sub/package.json": NODE})) == ()
+    both = detect(MemoryFiles({"pyproject.toml": "", "package.json": NODE}))
+    assert [found.stack for found in both] == [Stack.PYTHON, Stack.NODE]
+
+
+type Run = Callable[..., tuple[int, str]]
+
+
+@pytest.fixture
+def run(ready: Home, source: RepoSource, monkeypatch: pytest.MonkeyPatch) -> Run:
+    """Ejecuta `fragua connect` con GitHub simulado."""
+
+    def fake_prepare(name: str, home: Home, *_: object) -> object:
+        return prepare(name, home, FakeGitHub(make_info()), source)
+
+    monkeypatch.setattr(cli, "prepare", fake_prepare)
+
+    def invoke(*args: str, answer: str | None = None) -> tuple[int, str]:
+        result = CliRunner().invoke(cli.app, ["connect", "org/tienda", *args], input=answer)
+        return result.exit_code, f"{result.output}{result.exception or ''}"
+
+    return invoke
+
+
+@pytest.mark.scenario("CON-003-S2")
+def test_user_confirms_or_corrects_the_command(run: Run, ready: Home) -> None:
+    code, output = run(answer="make test\n")
+    assert code == 0, output
+    assert "pytest en conftest.py" in output
+    assert "No se modificó nada en GitHub" in output
+    assert load_pinned(ready.config).config.repo("org/tienda").test_command == "make test"
+
+    assert run("--yes")[0] == 0
+    assert load_pinned(ready.config).config.repo("org/tienda").test_command == "python -m pytest"
+
+    code, output = run("--stack", "node", "--yes")
+    assert code != 0
+    assert "--test-command" in output
+    assert run("--stack", "node", "--test-command", "npm t")[0] == 0
+    assert load_pinned(ready.config).config.repo("org/tienda").stack is Stack.NODE
+
+
+def test_unknown_stack_has_to_be_given(
+    run: Run, ready: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def nothing(files: object) -> tuple[Detection, ...]:
+        return ()
+
+    monkeypatch.setattr("fragua.connect.detect", nothing)
+    code, output = run("--yes")
+    assert code != 0
+    assert "--stack" in output
+    assert load_pinned(ready.config).config.repos.repos == ()
+    assert not list((ready.root / "repos").iterdir())
+
+    assert run("--stack", "python", "--test-command", "x")[0] == 0
+    assert run("--yes")[0] != 0  # ya estaba conectado: conserva su copia
+    assert ready.source_of("org/tienda").is_dir()
+
+
+def test_invalid_config_is_reported_before_downloading(run: Run, ready: Home) -> None:
+    (ready.config / "repos.yaml").write_text("schema_version: 1\nrepos: [", encoding="utf-8")
+    commit_all(ready.config)
+    code, output = run("--yes")
+    assert code != 0
+    assert "repos.yaml" in output
+    assert not (ready.root / "repos").exists()
+
+
+def test_connect_needs_init(home: Home) -> None:
+    result = CliRunner().invoke(cli.app, ["connect", "org/tienda"])
+    assert "fragua init" in str(result.exception)
+    assert not home.root.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "org/a",
+        "https://github.com/org/a",
+        "https://github.com/org/a.git",
+        "git@github.com:org/a.git",
+    ],
+)
+def test_repo_names(text: str) -> None:
+    assert parse_repo_name(text) == "org/a"
+
+
+@pytest.mark.parametrize("text", ["a", "org/..", "../a", "org/a/b", "https://otro.com/org/a", ""])
+def test_invalid_repo_names(text: str) -> None:
+    with pytest.raises(GitHubError):
+        parse_repo_name(text)
+
+
+def github(response: httpx.Response, token: str | None, seen: list[httpx.Request]) -> HttpGitHub:
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return response
+
+    return HttpGitHub(httpx.Client(transport=httpx.MockTransport(handle)), token)
+
+
+@pytest.mark.scenario("CON-004-S1")
+def test_reading_only_sends_get_requests() -> None:
+    seen: list[httpx.Request] = []
+    body = {**make_info().model_dump(), "extra": 1}
+    assert github(httpx.Response(200, json=body), TOKEN, seen).repo("org/tienda") == make_info()
+    assert github(httpx.Response(200, json=body), None, seen).repo("org/tienda")
+    assert [request.method for request in seen] == ["GET", "GET"]
+    assert seen[0].headers["authorization"] == f"Bearer {TOKEN}"
+    assert "authorization" not in seen[1].headers
+
+
+@pytest.mark.scenario("CON-004-S2")
+@pytest.mark.parametrize(
+    ("status", "headers", "token", "message"),
+    [
+        (404, {}, None, "FRAGUA_GITHUB_TOKEN"),
+        (404, {}, TOKEN, "no tiene acceso"),
+        (401, {}, TOKEN, "venció"),
+        (403, {"x-ratelimit-remaining": "0"}, None, "límite"),
+        (500, {}, None, "500"),
+        (200, {}, None, "inesperada"),
+    ],
+)
+def test_errors_explain_what_to_do(
+    status: int, headers: dict[str, str], token: str | None, message: str
+) -> None:
+    response = httpx.Response(status, headers=headers, json={})
+    with pytest.raises(GitHubError, match=message) as caught:
+        github(response, token, []).repo("org/tienda")
+    assert TOKEN not in str(caught.value)
+
+
+def test_token_is_only_for_github_and_never_in_arguments(tmp_path: Path) -> None:
+    init_repo(tmp_path / "r")
+    env = git_credentials(TOKEN)
+    assert TOKEN not in str(env)  # va codificado
+    key = "http.extraHeader"
+    args = ("config", "--get-urlmatch", key)
+    assert "Basic" in git(tmp_path / "r", *args, clone_url("org/a"), env=env)
+    with pytest.raises(FraguaError):
+        git(tmp_path / "r", *args, "https://otro.com/org/a", env=env)

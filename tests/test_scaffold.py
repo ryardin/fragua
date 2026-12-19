@@ -12,7 +12,6 @@ from fragua.config.models import Mode
 from fragua.evals.report import EvalReport, Kpi
 from fragua.gitio import git
 from fragua.scaffold import TEMPLATES, create_example_dataset, example_cases
-from tests.conftest import commit_all
 
 
 @pytest.mark.scenario("DIST-001-S1")
@@ -21,9 +20,7 @@ def test_init_creates_a_valid_config(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["init", str(target)])
     assert result.exit_code == 0, result.output
     assert (target / ".github" / "workflows" / "publish-tag.yml").is_file()
-    commit_all(target)
-    git(target, "tag", "v0.1.0")
-    config = load_pinned(target, "v0.1.0").config
+    config = load_pinned(target).config
     assert all(repo.mode is Mode.PROPOSALS_ONLY for repo in config.repos.repos)
 
 
@@ -62,7 +59,7 @@ def test_first_tag_can_be_published_with_the_example(tmp_path: Path) -> None:
     runner = CliRunner()
     config, dataset, reports = tmp_path / "config", tmp_path / "evals", tmp_path / "reports"
     assert runner.invoke(app, ["init", str(config)]).exit_code == 0
-    sha = commit_all(config)
+    sha = git(config, "rev-parse", "HEAD").strip()
     assert runner.invoke(app, ["evals", "example", str(dataset)]).exit_code == 0
     assert not git(dataset, "status", "--porcelain")
     # Un clon alcanza: el dataset no depende de ningún otro repo.

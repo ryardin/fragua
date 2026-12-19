@@ -1,4 +1,3 @@
-import re
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,7 @@ from fragua.errors import FraguaError
 from fragua.gitio import git
 from fragua.obs.trace import JsonlTraceSink, RunContext
 from fragua.schema import MissingSchemaVersion, UnsupportedSchemaVersion
-from tests.conftest import TEMPLATE, commit_all
+from tests.conftest import TEMPLATE, commit_all, init_repo
 from tests.fakes import FakeClock
 from tests.helpers import replace_in
 
@@ -98,11 +97,17 @@ def test_unknown_version_is_not_interpreted(version: str) -> None:
 
 
 @pytest.mark.scenario("CFG-004-S1")
-def test_start_without_tag_is_refused(config_repo: Path) -> None:
-    result = CliRunner().invoke(app, ["config", "show", "--config-repo", str(config_repo)])
-    assert result.exit_code != 0
-    # En GitHub Actions la salida lleva colores, que parten el nombre de la opción.
-    assert "--config-ref" in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+def test_without_tag_the_last_commit_is_used(config_repo: Path, tmp_path: Path) -> None:
+    replace_in(config_repo / "repos.yaml", "org/b", "org/c")
+    sha = commit_all(config_repo)
+    replace_in(config_repo / "repos.yaml", "org/c", "org/sin-guardar")
+    pinned = load_pinned(config_repo)
+    assert pinned.sha == sha
+    assert pinned.config.repo("org/c")
+    empty = tmp_path / "vacio"
+    init_repo(empty)
+    with pytest.raises(ConfigRefError, match="fragua init"):
+        load_pinned(empty)
 
 
 def test_branch_or_sha_do_not_pin_an_instance(config_repo: Path) -> None:
