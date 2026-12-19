@@ -1,17 +1,26 @@
 schema_version: 1
 
-# EJEMPLO: reemplazar por modelos reales con su precio vigente (USD por millón de tokens).
+# Precio de cada modelo, en USD por millón de tokens. Con ellos se controla el gasto: si el
+# proveedor los cambia, actualizalos. Verificados el 2026-12-18 en
+# https://platform.claude.com/docs/en/about-claude/pricing
+# Sin los precios de caché, ese modelo se usa sin caché.
 models:
-  example-coder:
-    provider: example
-    input_usd_per_mtok: 3
-    output_usd_per_mtok: 15
-  example-reviewer:
-    provider: example
-    input_usd_per_mtok: 5
-    output_usd_per_mtok: 25
+  claude-opus-5-5:
+    provider: anthropic
+    input_usd_per_mtok: 4
+    output_usd_per_mtok: 20
+    cache_read_usd_per_mtok: 0.20
+    cache_write_usd_per_mtok: 5
+  claude-sonnet-5-5:
+    provider: anthropic
+    input_usd_per_mtok: 2
+    output_usd_per_mtok: 10
+    cache_read_usd_per_mtok: 0.10
+    cache_write_usd_per_mtok: 2.50
 
 # El Reviewer no comparte modelo con el Coder.
+# `effort` (low, medium, high, xhigh, max) regula cuánto razona el modelo, y cuánto gasta.
+# `max_output_tokens` limita cada respuesta: su costo máximo tiene que entrar en el presupuesto.
 roles:
-  coder: { model: example-coder }
-  reviewer: { model: example-reviewer }
+  coder: { model: claude-opus-5-5, effort: high, max_output_tokens: 16000 }
+  reviewer: { model: claude-sonnet-5-5, effort: high, max_output_tokens: 16000 }

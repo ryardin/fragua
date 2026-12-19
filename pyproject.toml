@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Fragua: agentes de IA con gobierno determinista"
 requires-python = ">=3.13"
 dependencies = [
+    "anthropic==2.23.0",
     "httpx==0.29.0",
     "pydantic==2.14.4",
     "pyyaml==6.0.5",

@@ -35,6 +35,10 @@ class BudgetEntry(BaseModel):
     output_tokens: Annotated[int, Field(ge=0)] = 0
     input_usd_per_mtok: Usd = Decimal(0)
     output_usd_per_mtok: Usd = Decimal(0)
+    cache_read_tokens: Annotated[int, Field(ge=0)] = 0
+    cache_write_tokens: Annotated[int, Field(ge=0)] = 0
+    cache_read_usd_per_mtok: Usd = Decimal(0)
+    cache_write_usd_per_mtok: Usd = Decimal(0)
     cost_usd: Usd
 
 

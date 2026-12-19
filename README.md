@@ -18,7 +18,7 @@ fragua test owner/repo       # corre sus tests, aislados de tu máquina
 
 `connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
 
-Los límites de gasto y los modelos que trae la configuración son de ejemplo: revisalos antes de usarlos.
+Los límites de gasto que trae la configuración son de ejemplo: revisalos antes de usarlos.
 
 ### Docker
 
@@ -42,6 +42,19 @@ Se aceptan `uv.lock`, `poetry.lock`, `requirements*.txt` y las dependencias decl
 - Las dependencias que vienen de otro lado, como un repo git o un registro privado.
 - Los proyectos que no son compatibles con Python 3.13 o Node 24.
 - Los tests que necesitan red u otros servicios, como una base de datos.
+
+### Modelo de IA
+
+Los agentes van a usar modelos de Anthropic, con tu propia cuenta de la [consola](https://platform.claude.com/), que se paga aparte de una suscripción a Claude. Poné ahí también un límite de gasto. Para dar acceso a Fragua, elegí una opción:
+
+- Iniciar sesión con `ant auth login`, de la [CLI de Anthropic](https://github.com/anthropics/anthropic-cli).
+- Crear una clave de API y guardarla en la variable de entorno `ANTHROPIC_API_KEY`.
+
+Fragua no guarda la credencial ni la pasa al contenedor donde corre el código. `fragua model check` comprueba el acceso sin gastar.
+
+Antes de cada llamada, Fragua calcula su costo máximo con los precios de `routing_rules.yaml` y no la hace si supera alguno de tus límites. Esos precios no se actualizan solos.
+
+Para trabajar, los agentes envían al proveedor del modelo el pedido y las partes del código que necesiten.
 
 ### Repos privados
 
@@ -71,6 +84,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
+| `fragua model check` | Comprueba la credencial y los modelos, sin gastar |
 | `fragua mode status` | Muestra el kill switch y el modo de cada repo |
 | `fragua mode kill` / `fragua mode resume` | Detiene toda escritura / la habilita de nuevo |
 | `fragua mode drill` | Hace el simulacro mensual del kill switch |
