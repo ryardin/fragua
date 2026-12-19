@@ -22,7 +22,9 @@ from fragua.budget.policy import Scope, evaluate
 from fragua.clock import utc_now
 from fragua.coder.agent import Coder, Status, Task
 from fragua.coder.propose import Project, propose
+from fragua.config.edit import require_config, use_model
 from fragua.config.loader import (
+    ROUTING,
     DirectoryTree,
     load_candidate,
     load_pinned,
@@ -30,8 +32,8 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
-from fragua.config.models import RepoEntry, RoutingRulesFile, Stack
-from fragua.connect import RepoSource, discard, prepare, register, require_config, update_source
+from fragua.config.models import RepoEntry, Stack
+from fragua.connect import RepoSource, discard, prepare, register, update_source
 from fragua.detect import Detection
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
@@ -49,9 +51,10 @@ from fragua.github import (
 )
 from fragua.gitio import git
 from fragua.home import default_home
-from fragua.llm.claude import ClaudeProvider
-from fragua.llm.messages import ModelProvider, ModelRequest, UserMessage
-from fragua.llm.router import ModelRouter, provider_for, route_for
+from fragua.llm.claude import NAME as ANTHROPIC
+from fragua.llm.compatible import LOCAL
+from fragua.llm.providers import build_providers, check_role, endpoints
+from fragua.llm.router import ModelRouter
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.events import TraceEvent
@@ -207,7 +210,7 @@ def connect_repo(
 ) -> None:
     """Conecta un repo de GitHub, solo para lectura."""
     home = default_home()
-    require_config(home)
+    require_config(home.config)
     name = parse_repo_name(repo)
     token = os.environ.get(TOKEN_VARIABLE) or None
     typer.echo(f"Bajando una copia de {name}…")
@@ -305,20 +308,6 @@ def config_show(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
         typer.echo(f"{repo.name}: modo {repo.mode}, stack {repo.stack}")
 
 
-def _providers() -> Mapping[str, ModelProvider]:
-    return {"anthropic": ClaudeProvider()}
-
-
-def _check_model(rules: RoutingRulesFile, providers: Mapping[str, ModelProvider], role: str) -> str:
-    """Contar tokens es gratis y exige una credencial válida y acceso al modelo."""
-    route, entry = route_for(rules, role)
-    hello = (UserMessage(("Hola",)),)
-    provider_for(providers, entry).count_tokens(
-        ModelRequest(route.model, "", hello, (), 1, route.effort, cache=False)
-    )
-    return route.model
-
-
 @dataclass
 class _Progress:
     """Guarda la traza y va contando en la terminal lo que hace el agente."""
@@ -394,14 +383,15 @@ def try_issue(
             f"no queda presupuesto: mirá `fragua budget status --repo {entry.name} "
             f"--issue {number}`"
         )
-    providers = _providers()
-    _check_model(pinned.config.routing, providers, "coder")
+    providers = build_providers(pinned.config.routing)
+    model = check_role(pinned.config.routing, providers, "coder")
     token = os.environ.get(TOKEN_VARIABLE) or None
     with httpx.Client(timeout=30) as client:
         found = HttpGitHub(client, token).issue(entry.name, number)
     typer.echo(f"{entry.name}#{number}: {printable(found.title)}")
     if found.closed:
         typer.echo("Aviso: el issue está cerrado.")
+    typer.echo(f"Modelo: {model}")
     typer.echo(f"Gasto máximo de esta corrida: {remaining:.2f} USD, según tus límites.")
     _prepare_docker(entry)
     commit = update_source(source, clone_url(entry.name), entry.base_branch, git_credentials(token))
@@ -458,12 +448,53 @@ def try_issue(
 
 
 @model_app.command("check")
-def model_check(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
+def model_check(
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef = None,
+    role: Annotated[str | None, typer.Option(help="Solo este rol")] = None,
+) -> None:
     """Comprueba la credencial y el modelo de cada rol, sin gastar."""
     rules = load_pinned(config_repo, config_ref).config.routing
-    providers = _providers()
-    for role in sorted(rules.roles):
-        typer.echo(f"OK    {role}: {_check_model(rules, providers, role)}")
+    providers = build_providers(rules)
+    for name in [role] if role else sorted(rules.roles):
+        typer.echo(f"OK    {name}: {check_role(rules, providers, name)}")
+
+
+@model_app.command("use")
+def model_use(
+    *,
+    model: Annotated[str, typer.Argument(help="proveedor/modelo, como gemini/gemini-helium")],
+    role: Annotated[str, typer.Option(help="Rol que lo va a usar")] = "coder",
+    input_price: Annotated[
+        float | None, typer.Option(min=0, help="USD por millón de tokens de entrada")
+    ] = None,
+    output_price: Annotated[
+        float | None, typer.Option(min=0, help="USD por millón de tokens de salida")
+    ] = None,
+    effort: Annotated[
+        str | None, typer.Option(help="Cuánto razona, si el modelo lo permite (ej. high)")
+    ] = None,
+    config_repo: ConfigRepo,
+) -> None:
+    """Cambia el modelo de IA de un rol."""
+    provider, _, name = model.partition("/")
+    if not name:
+        raise FraguaError(f"`{model}`: se espera proveedor/modelo, como gemini/gemini-helium")
+    require_config(config_repo, ROUTING)
+    rules = load_tree(DirectoryTree(config_repo)).routing
+    available = endpoints(rules)
+    if provider != ANTHROPIC and provider not in available:
+        names = ", ".join(sorted([ANTHROPIC, *available]))
+        raise FraguaError(f"proveedor desconocido: `{provider}`. Disponibles: {names}")
+    if (input_price is None) != (output_price is None):
+        raise FraguaError("--input-price y --output-price van juntos")
+    prices = None
+    if input_price is not None and output_price is not None:
+        prices = (Decimal(str(input_price)), Decimal(str(output_price)))
+    elif provider == LOCAL:
+        prices = (Decimal(0), Decimal(0))
+    use_model(config_repo, role, provider, name, prices, effort)
+    typer.echo(f"{role} usa {provider}/{name}. Comprobalo con: fragua model check --role {role}")
 
 
 @mode_app.command("kill")

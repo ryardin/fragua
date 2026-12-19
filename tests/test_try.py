@@ -228,7 +228,7 @@ def attempt(
         return str(tmp_path / "trabajo")
 
     def invoke(provider: ScriptedProvider) -> tuple[int, str]:
-        monkeypatch.setattr(cli, "ClaudeProvider", lambda: provider)
+        monkeypatch.setattr("fragua.llm.providers.ClaudeProvider", lambda: provider)
         result = CliRunner().invoke(cli.app, ["try", "org/tienda#12"])
         return result.exit_code, f"{result.output}{result.exception or ''}"
 
