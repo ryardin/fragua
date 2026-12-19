@@ -119,8 +119,9 @@ class BudgetGuard:
         """`input_tokens` no incluye los de caché, que tienen su propio precio."""
         prices = self._prices(model)
         # Sin precio de caché declarado, se cobra como entrada común.
-        read_price = prices.cache_read_usd_per_mtok or prices.input_usd_per_mtok
-        write_price = prices.cache_write_usd_per_mtok or prices.input_usd_per_mtok
+        read_price, write_price = prices.cache_read_usd_per_mtok, prices.cache_write_usd_per_mtok
+        if read_price is None or write_price is None:
+            read_price = write_price = prices.input_usd_per_mtok
         cost = model_cost(
             input_tokens, output_tokens, prices.input_usd_per_mtok, prices.output_usd_per_mtok
         ) + model_cost(cache_read_tokens, cache_write_tokens, read_price, write_price)

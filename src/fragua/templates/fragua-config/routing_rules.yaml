@@ -1,7 +1,14 @@
 schema_version: 1
 
+# Para cambiar de modelo, lo más simple es `fragua model use proveedor/modelo`.
+# Proveedores incluidos: anthropic, gemini, groq, mistral, ollama, openai y openrouter. Para usar
+# otro servidor compatible con la API de OpenAI, declaralo así. La clave nunca va en este archivo:
+# `key_env` es el nombre de la variable de entorno que la contiene.
+# providers:
+#   mi-servidor: { url: "https://ia.ejemplo.com/v1", key_env: MI_SERVIDOR_KEY }
+
 # Precio de cada modelo, en USD por millón de tokens. Con ellos se controla el gasto: si el
-# proveedor los cambia, actualizalos. Verificados el 2026-12-18 en
+# proveedor los cambia, actualizalos. Los de Claude se verificaron el 2026-12-18 en
 # https://platform.claude.com/docs/en/about-claude/pricing
 # Sin los precios de caché, ese modelo se usa sin caché.
 models:
@@ -19,7 +26,8 @@ models:
     cache_write_usd_per_mtok: 2.50
 
 # El Reviewer no comparte modelo con el Coder.
-# `effort` (low, medium, high, xhigh, max) regula cuánto razona el modelo, y cuánto gasta.
+# `effort` (low, medium, high, xhigh, max) regula cuánto razona el modelo, y cuánto gasta. No
+# todos los modelos lo aceptan: sin él, se usa el valor del proveedor.
 # `tools` son las herramientas que puede usar; nada de lo que lea un agente puede ampliarlas.
 # `max_output_tokens` limita cada respuesta: su costo máximo tiene que entrar en el presupuesto.
 roles:

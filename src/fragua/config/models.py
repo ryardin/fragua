@@ -3,6 +3,7 @@
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -118,6 +119,26 @@ class GlobalPoliciesFile(StrictModel):
     coder: CoderPolicy = CoderPolicy()
 
 
+class Endpoint(StrictModel):
+    """Servidor compatible con la API Chat Completions de OpenAI."""
+
+    url: str
+    key_env: Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")] | None = None
+    """Variable de entorno con la clave: la clave en sí nunca va en la configuración."""
+    output_limit: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    """Cómo se llama el límite de salida en ese servidor."""
+
+    @model_validator(mode="after")
+    def _key_is_sent_encrypted(self) -> Self:
+        parts = urlsplit(self.url)
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+            raise ValueError("`url` tiene que ser una dirección http o https, sin usuario ni clave")
+        local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        if self.key_env and parts.scheme != "https" and not local:
+            raise ValueError("con `key_env` la dirección tiene que ser https")
+        return self
+
+
 class ModelEntry(StrictModel):
     provider: str
     input_usd_per_mtok: Usd
@@ -154,6 +175,8 @@ class RoleRoute(StrictModel):
 
 class RoutingRulesFile(StrictModel):
     schema_version: int
+    providers: dict[str, Endpoint] = {}
+    """Se suman a los incluidos, o los reemplazan."""
     models: dict[str, ModelEntry]
     roles: dict[str, RoleRoute]
 
@@ -162,6 +185,8 @@ class RoutingRulesFile(StrictModel):
         for role, route in self.roles.items():
             if route.model not in self.models:
                 raise ValueError(f"el rol `{role}` usa un modelo sin declarar: {route.model}")
+        if "anthropic" in self.providers:
+            raise ValueError("`anthropic` ya viene incluido y no se puede redefinir")
         return self
 
 

@@ -60,16 +60,32 @@ Se aceptan `uv.lock`, `poetry.lock`, `requirements*.txt` y las dependencias decl
 
 ### Modelo de IA
 
-Los agentes usan modelos de Anthropic, con tu propia cuenta de la [consola](https://platform.claude.com/), que se paga aparte de una suscripción a Claude. Poné ahí también un límite de gasto. Para dar acceso a Fragua, elegí una opción:
+Fragua trabaja con la IA que elijas, usando tu propia cuenta. De fábrica viene con Claude Opus 5.5, que es con la que se desarrolla. Estos proveedores ya vienen incluidos:
 
-- Iniciar sesión con `ant auth login`, de la [CLI de Anthropic](https://github.com/anthropics/anthropic-cli).
-- Crear una clave de API y guardarla en la variable de entorno `ANTHROPIC_API_KEY`.
+| Proveedor | Variable de entorno con tu clave |
+| :--- | :--- |
+| `anthropic` (Claude) | `ANTHROPIC_API_KEY`, o iniciar sesión con `ant auth login` |
+| `gemini` | `GEMINI_API_KEY` |
+| `openai` | `OPENAI_API_KEY` |
+| `openrouter` | `OPENROUTER_API_KEY` |
+| `groq` | `GROQ_API_KEY` |
+| `mistral` | `MISTRAL_API_KEY` |
+| `ollama`, en tu máquina | Sin clave ni costo |
 
-Fragua no guarda la credencial ni la pasa al contenedor donde corre el código. `fragua model check` comprueba el acceso sin gastar.
+Para cambiar de modelo, indicá su precio por millón de tokens, que figura en la página del proveedor:
 
-Antes de cada llamada, Fragua calcula su costo máximo con los precios de `routing_rules.yaml` y no la hace si supera alguno de tus límites. Esos precios no se actualizan solos.
+```sh
+fragua model use gemini/gemini-helium --input-price 1.50 --output-price 7.50
+fragua model check --role coder    # comprueba la clave y el modelo, sin gastar
+```
 
-Para trabajar, los agentes envían al proveedor del modelo el pedido y las partes del código que necesiten.
+- **El modelo tiene que poder usar herramientas** (*tool calling* o *function calling*). La calidad de las propuestas depende mucho del modelo: los chicos, como los que entran en una PC común, suelen fallar.
+- **Límites de gasto:** antes de cada llamada, Fragua calcula su costo máximo con los precios que indicaste y no la hace si supera alguno de tus límites. Esos precios no se actualizan solos. Poné también un límite en la cuenta del proveedor.
+- **Planes gratuitos:** indicá `--input-price 0 --output-price 0`. Suelen permitir pocas llamadas o pocos tokens por minuto y por día, y cada issue necesita varias llamadas. Si el proveedor rechaza el pedido por su tamaño, bajá `max_output_tokens` en `routing_rules.yaml`. Algunos proveedores usan lo que les enviás para mejorar sus productos, como el [plan gratuito de Gemini](https://ai.google.dev/gemini-api/terms): revisá las condiciones antes de usarlos con código privado.
+- **Ollama:** ampliá la memoria de conversación con `OLLAMA_CONTEXT_LENGTH` (por ejemplo, 32768). Si queda corta, el modelo pierde el principio del pedido sin avisar.
+- **Otros servidores:** sirve cualquiera compatible con la API Chat Completions de OpenAI. Se declara en `providers`, en `routing_rules.yaml`.
+
+Los agentes envían al proveedor el pedido y las partes del código que necesiten. Fragua no guarda las claves ni las pasa al contenedor donde corre el código.
 
 ### Repos privados
 
@@ -101,6 +117,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
+| `fragua model use proveedor/modelo` | Cambia el modelo de IA |
 | `fragua model check` | Comprueba la credencial y los modelos, sin gastar |
 | `fragua mode status` | Muestra el kill switch y el modo de cada repo |
 | `fragua mode kill` / `fragua mode resume` | Detiene toda escritura / la habilita de nuevo |

@@ -90,8 +90,12 @@ class ModelRequest:
 
 
 class ModelProvider(Protocol):
+    def check(self, model: str) -> None:
+        """Falla si la credencial no sirve o el modelo no está disponible. No genera gasto."""
+        ...
+
     def count_tokens(self, request: ModelRequest) -> int:
-        """Tokens de entrada del pedido. No genera gasto."""
+        """Tokens de entrada del pedido, o una cota superior. No genera gasto."""
         ...
 
     def complete(self, request: ModelRequest) -> Reply: ...

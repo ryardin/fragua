@@ -148,6 +148,11 @@ class ClaudeProvider:
 
     client: anthropic.Anthropic = field(default_factory=lambda: anthropic.Anthropic())
 
+    def check(self, model: str) -> None:
+        # Contar tokens es gratis y exige una credencial válida y acceso al modelo.
+        hello = (UserMessage(("Hola",)),)
+        self.count_tokens(ModelRequest(model, "", hello, (), 1, None, cache=False))
+
     def count_tokens(self, request: ModelRequest) -> int:
         parameters = _parameters(request)
         try:
