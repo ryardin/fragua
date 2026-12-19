@@ -152,3 +152,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 Opciones comunes, también como variables de entorno: `--config-repo` (`FRAGUA_CONFIG_REPO`), `--state-dir` (`FRAGUA_STATE_DIR`) y `--remote` (`FRAGUA_CONFIG_REMOTE`). Para que el flag `kill_switch` llegue desde GitHub hay que definir el remoto (por ejemplo `origin`); sin él se lee la rama local.
 
 ¿Querés modificar Fragua? Mirá [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Licencia
+
+[Apache 2.0](LICENSE): podés usar, modificar y distribuir Fragua, también con fines comerciales, si conservás los avisos de licencia.
