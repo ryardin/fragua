@@ -43,6 +43,9 @@ from fragua.github import (
 )
 from fragua.gitio import git
 from fragua.home import default_home
+from fragua.llm.claude import ClaudeProvider
+from fragua.llm.messages import ModelRequest, UserMessage
+from fragua.llm.router import provider_for, route_for
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.trace import JsonlTraceSink, RunContext, read_traces
@@ -56,6 +59,8 @@ mode_app = typer.Typer(no_args_is_help=True, help="Modos y kill switch")
 budget_app = typer.Typer(no_args_is_help=True, help="Presupuesto")
 evals_app = typer.Typer(no_args_is_help=True, help="Evals y gate de publicación")
 app.add_typer(config_app, name="config")
+model_app = typer.Typer(no_args_is_help=True, help="Modelos de IA")
+app.add_typer(model_app, name="model")
 app.add_typer(mode_app, name="mode")
 app.add_typer(budget_app, name="budget")
 app.add_typer(evals_app, name="evals")
@@ -124,7 +129,7 @@ def init(
     """Crea tu configuración: repos, límites de gasto, modelos y modos."""
     create_config(target)
     typer.echo(f"Configuración creada en {target}.")
-    typer.echo("Los límites de gasto y los modelos son de ejemplo: revisalos antes de usarlos.")
+    typer.echo("Los límites de gasto son de ejemplo: revisalos antes de usarlos.")
 
 
 def _announce_build() -> None:
@@ -278,6 +283,20 @@ def config_show(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
     typer.echo(f"{pinned.ref} → {pinned.sha}")
     for repo in pinned.config.repos.repos:
         typer.echo(f"{repo.name}: modo {repo.mode}, stack {repo.stack}")
+
+
+@model_app.command("check")
+def model_check(config_repo: ConfigRepo, config_ref: ConfigRef = None) -> None:
+    """Comprueba la credencial y el modelo de cada rol, sin gastar."""
+    rules = load_pinned(config_repo, config_ref).config.routing
+    providers = {"anthropic": ClaudeProvider()}
+    for role in sorted(rules.roles):
+        route, entry = route_for(rules, role)
+        hello = (UserMessage(("Hola",)),)
+        provider_for(providers, entry).count_tokens(
+            ModelRequest(route.model, "", hello, (), 1, route.effort, cache=False)
+        )
+        typer.echo(f"OK    {role}: {route.model}")
 
 
 @mode_app.command("kill")

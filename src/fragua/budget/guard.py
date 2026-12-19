@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from fragua.budget.entries import BudgetEntry, BudgetLedger
 from fragua.budget.policy import Action, BudgetDecision, LevelStatus, Scope, evaluate, model_cost
 from fragua.config.loader import FraguaConfig
+from fragua.config.models import ModelEntry
 from fragua.errors import FraguaError
 from fragua.modes.guard import Effect, EffectKind, WriteGuard
 from fragua.modes.kill_switch import KillSwitchActive
@@ -94,7 +95,10 @@ class BudgetGuard:
         self, run: RunContext, model: str, input_tokens: int, max_output_tokens: int
     ) -> None:
         """Se llama antes de cada llamada, con el máximo de tokens que podría consumir."""
-        cost, _, _ = self._price(model, input_tokens, max_output_tokens)
+        prices = self._prices(model)
+        # Todavía no se sabe qué parte irá a caché, y escribirla cuesta más que la entrada común.
+        input_price = max(prices.input_usd_per_mtok, prices.cache_write_usd_per_mtok or Decimal(0))
+        cost = model_cost(input_tokens, max_output_tokens, input_price, prices.output_usd_per_mtok)
         decision = self._evaluate(run, cost)
         if decision.action is Action.PAUSE:
             error = BudgetExceeded(decision)
@@ -103,9 +107,23 @@ class BudgetGuard:
             raise error
 
     def record_model_call(
-        self, run: RunContext, model: str, input_tokens: int, output_tokens: int
+        self,
+        run: RunContext,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
     ) -> BudgetEntry:
-        cost, input_price, output_price = self._price(model, input_tokens, output_tokens)
+        """`input_tokens` no incluye los de caché, que tienen su propio precio."""
+        prices = self._prices(model)
+        # Sin precio de caché declarado, se cobra como entrada común.
+        read_price = prices.cache_read_usd_per_mtok or prices.input_usd_per_mtok
+        write_price = prices.cache_write_usd_per_mtok or prices.input_usd_per_mtok
+        cost = model_cost(
+            input_tokens, output_tokens, prices.input_usd_per_mtok, prices.output_usd_per_mtok
+        ) + model_cost(cache_read_tokens, cache_write_tokens, read_price, write_price)
         entry = BudgetEntry(
             ts=run.clock(),
             kind="model",
@@ -116,8 +134,12 @@ class BudgetGuard:
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            input_usd_per_mtok=input_price,
-            output_usd_per_mtok=output_price,
+            input_usd_per_mtok=prices.input_usd_per_mtok,
+            output_usd_per_mtok=prices.output_usd_per_mtok,
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            cache_read_usd_per_mtok=read_price,
+            cache_write_usd_per_mtok=write_price,
             cost_usd=cost,
         )
         self._record(run, entry, "model_call")
@@ -140,6 +162,10 @@ class BudgetGuard:
         self.ledger.append(entry)
         run.emit(
             event,
+            {
+                "cache_read_tokens": entry.cache_read_tokens,
+                "cache_write_tokens": entry.cache_write_tokens,
+            },
             model=entry.model,
             input_tokens=entry.input_tokens,
             output_tokens=entry.output_tokens,
@@ -172,14 +198,11 @@ class BudgetGuard:
             next_cost,
         )
 
-    def _price(
-        self, model: str, input_tokens: int, output_tokens: int
-    ) -> tuple[Decimal, Decimal, Decimal]:
+    def _prices(self, model: str) -> ModelEntry:
         entry = self.config.routing.models.get(model)
         if entry is None:
             raise FraguaError(f"el modelo `{model}` no tiene precio en routing_rules.yaml")
-        prices = entry.input_usd_per_mtok, entry.output_usd_per_mtok
-        return model_cost(input_tokens, output_tokens, *prices), *prices
+        return entry
 
 
 def _repo(run: RunContext) -> str:

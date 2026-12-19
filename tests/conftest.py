@@ -21,6 +21,18 @@ repos:
 """
 
 
+# Precios fijos: los tests de gasto no dependen de los modelos que traiga la plantilla.
+ROUTING = """\
+schema_version: 1
+models:
+  example-coder: { provider: example, input_usd_per_mtok: 3, output_usd_per_mtok: 15 }
+  example-reviewer: { provider: example, input_usd_per_mtok: 5, output_usd_per_mtok: 25 }
+roles:
+  coder: { model: example-coder }
+  reviewer: { model: example-reviewer }
+"""
+
+
 def commit_all(repo: Path, message: str = "cambio") -> str:
     git(repo, "add", "-A")
     identity = ("-c", "user.name=test", "-c", "user.email=test@example.com")
@@ -59,6 +71,7 @@ def config_dir(tmp_path: Path) -> Path:
     target = tmp_path / "fragua-config"
     shutil.copytree(TEMPLATE, target)
     (target / "repos.yaml").write_text(REPOS, encoding="utf-8")
+    (target / "routing_rules.yaml").write_text(ROUTING, encoding="utf-8")
     return target
 
 

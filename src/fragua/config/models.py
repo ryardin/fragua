@@ -114,10 +114,22 @@ class ModelEntry(StrictModel):
     provider: str
     input_usd_per_mtok: Usd
     output_usd_per_mtok: Usd
+    cache_read_usd_per_mtok: Usd | None = None
+    cache_write_usd_per_mtok: Usd | None = None
+    """Sin estos dos precios, el modelo se usa sin caché."""
+
+    @model_validator(mode="after")
+    def _both_cache_prices(self) -> Self:
+        if (self.cache_read_usd_per_mtok is None) != (self.cache_write_usd_per_mtok is None):
+            raise ValueError("los precios de lectura y escritura de caché van juntos")
+        return self
 
 
 class RoleRoute(StrictModel):
     model: str
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    """Cuánto razona el modelo; sin definir, el valor por defecto del proveedor."""
+    max_output_tokens: Annotated[int, Field(ge=1)] = 16000
 
 
 class RoutingRulesFile(StrictModel):
