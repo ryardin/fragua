@@ -112,6 +112,12 @@ def test_resources_are_limited(image: str) -> None:
         assert long.output.endswith("final\n")
 
 
+def test_folder_cannot_escape_the_work_area(image: str) -> None:
+    for folder in ("..", "a:b", "a/b", ""):
+        with pytest.raises(SandboxError, match="carpeta"), open_sandbox(image, folder=folder):
+            pass
+
+
 def test_container_is_destroyed_even_after_an_error(image: str) -> None:
     names: list[str] = []
 

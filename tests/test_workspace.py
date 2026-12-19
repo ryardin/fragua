@@ -279,9 +279,10 @@ def connected(home: Home, tmp_path: Path) -> Home:
     info = RepoInfo(full_name="org/tienda", default_branch="main", private=False, archived=False)
     register(home, info, Stack.PYTHON, "python -m pytest -q")
     test = (
-        "import socket, six, tienda, pytest\n"
+        "import pathlib, socket, six, tienda, pytest\n"
         "def test_ok():\n"
         "    assert tienda.PRECIO == 5\n"
+        "    assert pathlib.Path.cwd().name == 'tienda'\n"
         "    with pytest.raises(OSError):\n"
         "        socket.create_connection(('pypi.org', 443), 5)\n"
     )

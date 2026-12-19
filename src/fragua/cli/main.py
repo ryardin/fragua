@@ -249,7 +249,10 @@ def run_repo_tests(
     typer.echo(f"Instalando las dependencias de {entry.name} ({commit[:7]})…")
     command = entry.test_command
     limits = Limits(lifetime_seconds=3600 + timeout * 60)
-    with open_workspace(entry.stack, source, commit, command, on_blocked, limits) as sandbox:
+    folder = entry.name.split("/")[1]
+    with open_workspace(
+        entry.stack, source, commit, command, on_blocked, limits, folder
+    ) as sandbox:
         typer.echo(f"Corriendo `{command}`…")
         result = sandbox.run(command, timeout * 60)
     run.emit("tests_finished", {"commit": commit, "exit_code": result.exit_code})

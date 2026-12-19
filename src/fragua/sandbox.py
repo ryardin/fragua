@@ -254,10 +254,14 @@ class Sandbox:
 
 @contextmanager
 def open_sandbox(
-    image: str, limits: Limits | None = None, network: str = "none"
+    image: str, limits: Limits | None = None, network: str = "none", folder: str = "repo"
 ) -> Generator[Sandbox]:
     """Contenedor nuevo, sin credenciales ni carpetas de la máquina. Se destruye al salir."""
+    if not re.fullmatch(r"[\w-][\w.-]*", folder):
+        raise SandboxError(f"nombre de carpeta inválido: {folder}")
     limits = limits or Limits()
+    # Hay tests que dependen de que la carpeta se llame como el repo.
+    work = f"/work/{folder}"
     cpus = min(limits.cpus, check_docker())
     sandbox = Sandbox(f"fragua-{uuid.uuid4().hex[:12]}", limits)
     tmpfs = "rw,exec,nosuid,nodev,uid=1000,gid=1000"
@@ -268,11 +272,11 @@ def open_sandbox(
             *("--network", network, "--log-driver", "none"),
             *("--cpus", str(cpus), "--pids-limit", str(limits.processes)),
             *("--memory", f"{limits.memory_mb}m", "--memory-swap", f"{limits.memory_mb}m"),
-            *("--tmpfs", f"/work:{tmpfs},size={limits.disk_mb}m"),
+            *("--tmpfs", f"{work}:{tmpfs},size={limits.disk_mb}m"),
             *("--tmpfs", f"/deps:{tmpfs},size={limits.disk_mb}m"),
             *("--tmpfs", f"/tmp:{tmpfs},size={limits.disk_mb // 4}m"),  # noqa: S108
             *(part for name in _PROXY_VARIABLES for part in ("--env", f"{name}=")),
-            *("--env", "HOME=/tmp", "--workdir", "/work", "--user", "0:0"),
+            *("--env", "HOME=/tmp", "--workdir", work, "--user", "0:0"),
             *("--entrypoint", "sleep", image, str(limits.lifetime_seconds)),
         )
         if started.returncode != 0:

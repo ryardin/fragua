@@ -129,13 +129,14 @@ def open_workspace(
     test_command: str,
     on_blocked: BlockedReporter,
     limits: Limits | None = None,
+    folder: str = "repo",
 ) -> Generator[Sandbox]:
     """El código del repo entra recién cuando el sandbox ya no tiene red."""
     limits = limits or Limits()
     plan = plan_install(stack, BareRepoFiles(source, commit), test_command)
     with (
         open_egress(REGISTRIES[stack], limits.lifetime_seconds) as egress,
-        open_sandbox(ensure_image(stack), limits, network=egress.network) as sandbox,
+        open_sandbox(ensure_image(stack), limits, network=egress.network, folder=folder) as sandbox,
     ):
         try:
             if plan.manifests:
