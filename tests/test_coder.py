@@ -458,7 +458,21 @@ def test_all_results_of_a_turn_go_together(scene: Scene) -> None:
 def test_earlier_failures_are_reported_to_the_agent(scene: Scene) -> None:
     provider = ScriptedProvider([says("nada")])
     scene.solve(provider, baseline=ran(1, "red"))
-    assert external(provider) == ["La suma resta\n\nsuma(2, 1) da 1", "FAILED red\n"]
+    issue, files, failed = external(provider)
+    assert (issue, failed) == ("La suma resta\n\nsuma(2, 1) da 1", "FAILED red\n")
+    assert files.splitlines() == sorted(FILES)
+
+
+def test_large_repo_is_summarized_by_folder(tmp_path: Path, scene: Scene) -> None:
+    files = {f"src/m{number}.py": "" for number in range(300)} | {"LEEME": "x"}
+    (tmp_path / "grande").mkdir()
+    scene.draft = Draft(make_bare(tmp_path / "grande", files), "HEAD")
+    provider = ScriptedProvider([says("nada")])
+    scene.solve(provider)
+    assert external(provider)[1] == "LEEME\nsrc/ (300 archivos)"
+    first = provider.requests[0].messages[0]
+    assert isinstance(first, UserMessage)
+    assert "El repo tiene 301 archivos. En la raíz hay:" in first.parts
 
 
 def test_step_limit_keeps_the_work_done(scene: Scene) -> None:

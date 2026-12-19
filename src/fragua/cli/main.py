@@ -4,6 +4,7 @@ import io
 import os
 import re
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping
@@ -40,6 +41,18 @@ from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
 from fragua.evals.gate import compare, require_gate, revoke_gate, save_gate
 from fragua.evals.golden import HostCommandRunner
+from fragua.evals.measure import (
+    CaseResult,
+    CoderRunner,
+    MeasureBudget,
+    Store,
+    Subject,
+    fingerprint,
+    measure,
+    pending,
+    with_measured_repos,
+)
+from fragua.evals.measure import to_markdown as measurement_markdown
 from fragua.evals.report import load_report, run_evals, save_report, to_markdown
 from fragua.github import (
     TOKEN_VARIABLE,
@@ -49,12 +62,12 @@ from fragua.github import (
     parse_issue,
     parse_repo_name,
 )
-from fragua.gitio import git
+from fragua.gitio import git, remove_tree
 from fragua.home import default_home
 from fragua.llm.claude import NAME as ANTHROPIC
 from fragua.llm.compatible import LOCAL
 from fragua.llm.providers import build_providers, check_role, endpoints
-from fragua.llm.router import ModelRouter
+from fragua.llm.router import ModelRouter, route_for
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.events import TraceEvent
@@ -239,9 +252,9 @@ def _connected(entry: RepoEntry) -> tuple[Path, str]:
     return source, entry.test_command
 
 
-def _prepare_docker(entry: RepoEntry) -> None:
+def _prepare_docker(*stacks: Stack) -> None:
     check_docker()
-    for stack in {Stack.PYTHON, entry.stack}:
+    for stack in {Stack.PYTHON, *stacks}:
         ensure_image(stack, _announce_build)
 
 
@@ -259,7 +272,7 @@ def run_repo_tests(
     pinned = load_pinned(config_repo, config_ref)
     entry = pinned.config.repo(parse_repo_name(repo))
     source, command = _connected(entry)
-    _prepare_docker(entry)
+    _prepare_docker(entry.stack)
     run = RunContext(
         sink=JsonlTraceSink(state_dir / "traces", instance_id),
         clock=utc_now,
@@ -346,7 +359,7 @@ class _Progress:
 
 
 class _KeepLocal:
-    """Al agotarse el presupuesto no se avisa en GitHub: `try` no escribe nada ahí."""
+    """Al agotarse el presupuesto no se avisa en GitHub: acá no se escribe nada ahí."""
 
     def pause(self, run: RunContext, reason: str) -> None: ...
 
@@ -393,7 +406,7 @@ def try_issue(
         typer.echo("Aviso: el issue está cerrado.")
     typer.echo(f"Modelo: {model}")
     typer.echo(f"Gasto máximo de esta corrida: {remaining:.2f} USD, según tus límites.")
-    _prepare_docker(entry)
+    _prepare_docker(entry.stack)
     commit = update_source(source, clone_url(entry.name), entry.base_branch, git_credentials(token))
 
     progress = _Progress(JsonlTraceSink(state_dir / "traces", instance_id))
@@ -617,6 +630,128 @@ def evals_example(target: Annotated[Path, typer.Argument(help="Carpeta nueva")])
     typer.echo(f"Dataset de ejemplo creado en {target}.")
 
 
+def _dataset_version(dataset: Path) -> str:
+    if git(dataset, "status", "--porcelain", "--", ".").strip():
+        raise FraguaError(f"{dataset} tiene cambios sin commitear: el eval no sería reproducible")
+    return git(dataset, "rev-parse", "HEAD").strip()
+
+
+@evals_app.command("measure")
+def evals_measure(
+    *,
+    max_usd: Annotated[
+        float | None,
+        typer.Option(min=0, help="Gasto máximo de toda la medición. Obligatorio si tiene precio"),
+    ] = None,
+    dataset: Annotated[
+        Path | None,
+        typer.Option(envvar="FRAGUA_EVALS_DIR", help="Sin él, los 20 issues de ejemplo"),
+    ] = None,
+    cases: Annotated[int | None, typer.Option(min=1, help="Solo los primeros N issues")] = None,
+    repeat: Annotated[int, typer.Option(min=1, help="Veces que se intenta cada issue")] = 1,
+    timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef = None,
+    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    state_dir: StateDir,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+) -> None:
+    """Mide cuántos issues resuelve el modelo del Coder. Si se corta, repetilo y sigue."""
+    pinned = load_pinned(config_repo, config_ref)
+    switch = _switch(State(state_dir), config_repo, live_branch, remote)
+    switch.ensure_inactive()
+    if dataset is None:
+        dataset = default_home().example_dataset
+        if not dataset.exists():
+            create_example_dataset(dataset)
+    chosen = load_dataset(dataset).golden[:cases]
+    if not chosen:
+        raise FraguaError(f"{dataset} no tiene issues en golden_set")
+    version = _dataset_version(dataset)
+
+    rules = pinned.config.routing
+    providers = build_providers(rules)
+    model = check_role(rules, providers, "coder")
+    route, entry = route_for(rules, "coder")
+    if max_usd is None:
+        if entry.input_usd_per_mtok or entry.output_usd_per_mtok:
+            raise FraguaError(f"{model} tiene costo: indicá cuánto gastar como máximo, --max-usd")
+        max_usd = 0
+    config = with_measured_repos(pinned.config, chosen)
+    key = fingerprint(config, version)
+    folder = default_home().measurements / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', model)}-{key}"
+    store = Store(folder)
+    prefix = f"measure-{key}-"
+    ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
+    spent = sum((e.cost_usd for e in ledger.entries() if e.run_id.startswith(prefix)), Decimal(0))
+    progress = _Progress(JsonlTraceSink(state_dir / "traces", instance_id))
+    guard = BudgetGuard(
+        config, ledger, WarningLog(state_dir / "budget-warnings"), progress, _KeepLocal()
+    )
+    budget = MeasureBudget(
+        guard, Decimal(str(max_usd)), config.policies.budget.issue.limit_usd, spent
+    )
+    total = len(chosen) * repeat
+    left = len(pending(chosen, repeat, store.results()))
+    typer.echo(f"Modelo: {model}")
+    typer.echo(f"Intentos: {total}, faltan {left}.")
+    typer.echo(f"Gasto máximo de la medición: {max_usd:.2f} USD. Ya gastado: {spent:.4f} USD.")
+    if left:
+        _prepare_docker(*(case.spec.stack for case in chosen))
+
+    def new_run(repo: str) -> RunContext:
+        return RunContext(
+            sink=progress,
+            clock=utc_now,
+            instance_id=instance_id,
+            config_sha=pinned.sha,
+            run_id=f"{prefix}{uuid.uuid4().hex[:12]}",
+            role="coder",
+            repo=repo,
+        )
+
+    def results() -> list[CaseResult]:
+        ids = {case.id for case in chosen}
+        return [r for r in store.results() if r.case_id in ids and r.repetition <= repeat]
+
+    def report() -> str:
+        subject = Subject(model, route.effort, version, key, len(chosen), repeat, budget.spent)
+        text = measurement_markdown(subject, results())
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "informe.md").write_text(text, encoding="utf-8", newline="\n")
+        return text
+
+    def on_result(result: CaseResult) -> None:
+        report()
+        done = results()
+        typer.echo(
+            f"[{len(done)}/{total}] {result.case_id}: "
+            f"{'resuelto' if result.resolved else 'no resuelto'} ({result.status}). "
+            f"Van {sum(r.resolved for r in done)} resueltos y {budget.spent:.4f} USD.\n"
+        )
+
+    stopped: FraguaError | None = None
+    scratch = Path(tempfile.mkdtemp(prefix="fragua-measure-"))
+    try:
+        coder = Coder(
+            ModelRouter(rules, providers, budget), config.policies.coder, switch.ensure_inactive
+        )
+        runner = CoderRunner(coder, budget, config, new_run, scratch, progress.notify, timeout * 60)
+        measure(chosen, repeat, store, runner, on_result)
+    except FraguaError as exc:
+        stopped = exc
+    finally:
+        remove_tree(scratch)
+    typer.echo(report())
+    typer.echo(f"Informe: {folder / 'informe.md'}")
+    if stopped:
+        raise FraguaError(
+            f"la medición se cortó: {stopped}\nLo hecho quedó guardado: repetí el mismo comando "
+            "y sigue desde ahí."
+        ) from stopped
+
+
 @evals_app.command("run")
 def evals_run(
     *,
@@ -630,14 +765,13 @@ def evals_run(
     """Corre los evals y guarda el reporte en JSON y Markdown."""
     pinned = load_candidate(config_repo, config_ref)
     data = load_dataset(dataset)
-    if git(dataset, "status", "--porcelain", "--", ".").strip():
-        raise FraguaError(f"{dataset} tiene cambios sin commitear: el eval no sería reproducible")
+    version = _dataset_version(dataset)
     report = run_evals(
         data,
         load_agents(agents, data),
         HostCommandRunner(),
         agents_name=agents,
-        dataset_version=git(dataset, "rev-parse", "HEAD").strip(),
+        dataset_version=version,
         config_ref=config_ref,
         config_sha=pinned.sha,
         repeat=repeat or pinned.config.policies.evals.repeat,

@@ -31,6 +31,10 @@ class ModelInterrupted(ModelError):
         self.usage = usage
 
 
+class UnusableReply(ModelInterrupted):
+    """El modelo contestó algo que no sirve: es una falla suya, no del servicio."""
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
