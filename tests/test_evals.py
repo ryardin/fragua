@@ -7,11 +7,11 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from sf.cli.main import app
-from sf.config.loader import DirectoryTree, load_tree
-from sf.config.yamlio import ConfigError
-from sf.errors import SfError
-from sf.evals.agents import (
+from fragua.cli.main import app
+from fragua.config.loader import DirectoryTree, load_tree
+from fragua.config.yamlio import ConfigError
+from fragua.errors import FraguaError
+from fragua.evals.agents import (
     Answer,
     Ask,
     BriefDraft,
@@ -23,13 +23,13 @@ from sf.evals.agents import (
     Review,
     load_agents,
 )
-from sf.evals.bugs import run_bug_case
-from sf.evals.datasets import Dataset, DatasetError, load_dataset
-from sf.evals.gate import compare, require_gate, save_gate
-from sf.evals.golden import HostCommandRunner, run_golden_case
-from sf.evals.intake import run_intake_case
-from sf.evals.report import EvalReport, Kpi, KpiStats, aggregate, compute_kpis, run_evals
-from sf.gitio import git
+from fragua.evals.bugs import run_bug_case
+from fragua.evals.datasets import Dataset, DatasetError, load_dataset
+from fragua.evals.gate import compare, require_gate, save_gate
+from fragua.evals.golden import HostCommandRunner, run_golden_case
+from fragua.evals.intake import run_intake_case
+from fragua.evals.report import EvalReport, Kpi, KpiStats, aggregate, compute_kpis, run_evals
+from fragua.gitio import git
 from tests.conftest import TEMPLATE, commit_all, init_repo
 from tests.fakes import FakeClock
 from tests.helpers import SHA
@@ -47,7 +47,7 @@ def write_yaml(path: Path, data: object) -> None:
 @pytest.fixture
 def dataset_dir(tmp_path: Path) -> Path:
     """Dataset mínimo con un repo real: `add` resta, y el arreglo la hace sumar."""
-    root = tmp_path / "sf-evals"
+    root = tmp_path / "fragua-evals"
     init_repo(root)
     source = tmp_path / "calc"
     init_repo(source)
@@ -123,7 +123,7 @@ class FixedSolver:
 def _log(workspace: Path) -> str:
     try:
         return git(workspace, "log", "--all", "--format=%s")
-    except SfError:
+    except FraguaError:
         return ""
 
 
@@ -270,7 +270,7 @@ def make_report(sha: str = SHA, **changes: object) -> EvalReport:
         config_ref="v1.4.0",
         config_sha=sha,
         dataset_version="d1",
-        agents="sf",
+        agents="propios",
         repeat=3,
         dataset_gaps=(),
         kpis=perfect,
@@ -361,7 +361,7 @@ def test_gate_record_is_bound_to_its_sha(tmp_path: Path) -> None:
     assert require_gate(tmp_path, SHA).candidate_sha == SHA
     other = "b" * 40
     path.rename(tmp_path / f"{other}.gate.json")
-    with pytest.raises(SfError, match="no corresponde"):
+    with pytest.raises(FraguaError, match="no corresponde"):
         require_gate(tmp_path, other)
 
 
@@ -392,12 +392,12 @@ def custom_agents(dataset: Dataset) -> EvalAgents:
 def test_agents_can_be_plugged_in(dataset: Dataset) -> None:
     assert load_agents("tests.test_evals:custom_agents", dataset)
     for name in ("otro", "no_existe:x", "tests.test_evals:SHA", "builtins:repr"):
-        with pytest.raises(SfError):
+        with pytest.raises(FraguaError):
             load_agents(name, dataset)
 
 
 def test_repeat_must_be_positive(dataset: Dataset) -> None:
-    with pytest.raises(SfError, match="repeat"):
+    with pytest.raises(FraguaError, match="repeat"):
         run_evals(
             dataset,
             custom_agents(dataset),

@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from sf.cli.main import app
-from sf.config.loader import (
+from fragua.cli.main import app
+from fragua.config.loader import (
     ConfigRefError,
     DirectoryTree,
     InvalidConfig,
@@ -14,12 +14,12 @@ from sf.config.loader import (
     load_pinned,
     load_tree,
 )
-from sf.config.models import ModesFile
-from sf.config.yamlio import ConfigError, parse_yaml
-from sf.errors import SfError
-from sf.gitio import git
-from sf.obs.trace import JsonlTraceSink, RunContext
-from sf.schema import MissingSchemaVersion, UnsupportedSchemaVersion
+from fragua.config.models import ModesFile
+from fragua.config.yamlio import ConfigError, parse_yaml
+from fragua.errors import FraguaError
+from fragua.gitio import git
+from fragua.obs.trace import JsonlTraceSink, RunContext
+from fragua.schema import MissingSchemaVersion, UnsupportedSchemaVersion
 from tests.conftest import TEMPLATE, commit_all
 from tests.fakes import FakeClock
 from tests.helpers import replace_in
@@ -138,4 +138,4 @@ def test_validate_command_fails_on_invalid_file(config_dir: Path) -> None:
     (config_dir / "modes.yaml").write_text("schema_version: 1\n", encoding="utf-8")
     result = runner.invoke(app, ["config", "validate", str(config_dir)])
     assert result.exit_code != 0
-    assert isinstance(result.exception, SfError)
+    assert isinstance(result.exception, FraguaError)

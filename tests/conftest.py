@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from sf.config.loader import DirectoryTree, SfConfig, load_tree
-from sf.gitio import git
-from sf.scaffold import TEMPLATES
+from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
+from fragua.gitio import git
+from fragua.scaffold import TEMPLATES
 from tests.fakes import FakeClock, MemoryTraceSink
 
-TEMPLATE = TEMPLATES / "sf-config"
+TEMPLATE = TEMPLATES / "fragua-config"
 REPOS = """\
 schema_version: 1
 repos:
@@ -32,7 +32,7 @@ def init_repo(path: Path) -> None:
 
 @pytest.fixture
 def config_dir(tmp_path: Path) -> Path:
-    target = tmp_path / "sf-config"
+    target = tmp_path / "fragua-config"
     shutil.copytree(TEMPLATE, target)
     (target / "repos.yaml").write_text(REPOS, encoding="utf-8")
     return target
@@ -47,7 +47,7 @@ def config_repo(config_dir: Path) -> Path:
 
 
 @pytest.fixture
-def config(config_dir: Path) -> SfConfig:
+def config(config_dir: Path) -> FraguaConfig:
     return load_tree(DirectoryTree(config_dir))
 
 

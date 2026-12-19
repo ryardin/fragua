@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sf.obs.trace import RunContext, TraceSink
+from fragua.obs.trace import RunContext, TraceSink
 from tests.fakes import FakeClock
 
 SHA = "a" * 40

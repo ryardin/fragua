@@ -1,0 +1,313 @@
+"""CLI `fragua`."""
+
+import io
+import re
+import sys
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated
+from zoneinfo import ZoneInfo
+
+import typer
+
+from fragua.budget.entries import JsonlBudgetLedger
+from fragua.budget.policy import Scope, evaluate
+from fragua.clock import utc_now
+from fragua.config.loader import (
+    DirectoryTree,
+    load_candidate,
+    load_pinned,
+    load_tree,
+    resolve_candidate,
+    resolve_tag,
+)
+from fragua.errors import FraguaError
+from fragua.evals.agents import REFERENCE, load_agents
+from fragua.evals.datasets import load_dataset
+from fragua.evals.gate import compare, require_gate, revoke_gate, save_gate
+from fragua.evals.golden import HostCommandRunner
+from fragua.evals.report import load_report, run_evals, save_report, to_markdown
+from fragua.gitio import git
+from fragua.modes.drill import DrillLog, overdue_notice, run_drill
+from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
+from fragua.obs.trace import read_traces
+from fragua.scaffold import create_config, create_example_dataset
+
+app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, help="Fragua")
+config_app = typer.Typer(no_args_is_help=True, help="Configuración versionada")
+mode_app = typer.Typer(no_args_is_help=True, help="Modos y kill switch")
+budget_app = typer.Typer(no_args_is_help=True, help="Presupuesto")
+evals_app = typer.Typer(no_args_is_help=True, help="Evals y gate de publicación")
+app.add_typer(config_app, name="config")
+app.add_typer(mode_app, name="mode")
+app.add_typer(budget_app, name="budget")
+app.add_typer(evals_app, name="evals")
+
+StateDir = Annotated[
+    Path, typer.Option(envvar="FRAGUA_STATE_DIR", help="Estado que comparten las instancias")
+]
+ConfigRepo = Annotated[
+    Path, typer.Option(envvar="FRAGUA_CONFIG_REPO", help="Clon de fragua-config")
+]
+ConfigRef = Annotated[str, typer.Option(help="Tag de fragua-config")]
+LiveBranch = Annotated[
+    str, typer.Option(envvar="FRAGUA_CONFIG_BRANCH", help="Rama del kill switch")
+]
+Remote = Annotated[
+    str | None,
+    typer.Option(envvar="FRAGUA_CONFIG_REMOTE", help="Remoto del que leer el flag (ej. origin)"),
+]
+Reports = Annotated[Path, typer.Option(help="Carpeta de reportes")]
+
+DEFAULT_STATE = Path("fragua-state")
+DEFAULT_REPORTS = Path("eval-reports")
+
+
+@dataclass(frozen=True)
+class State:
+    root: Path
+
+    @property
+    def override(self) -> LocalOverride:
+        return LocalOverride(self.root / "kill_switch.json")
+
+    @property
+    def drills(self) -> DrillLog:
+        return DrillLog(self.root / "drills.jsonl")
+
+
+def _warn(message: str) -> None:
+    typer.echo(message, err=True)
+
+
+def _switch(state: State, repo: Path, branch: str, remote: str | None) -> KillSwitch:
+    return KillSwitch([state.override, ConfigFlag(repo, branch, remote)])
+
+
+@app.command("init")
+def init(target: Annotated[Path, typer.Argument(help="Carpeta nueva")]) -> None:
+    """Crea tu `fragua-config`: repos, límites de gasto, modelos y modos."""
+    create_config(target)
+    typer.echo(f"Configuración creada en {target}.")
+    typer.echo("Completá repos.yaml, global_policies.yaml y routing_rules.yaml; después:")
+    typer.echo(f"  fragua config validate {target}")
+
+
+@config_app.command("validate")
+def config_validate(path: Annotated[Path, typer.Argument(help="Árbol de fragua-config")]) -> None:
+    """Valida todos los archivos de configuración."""
+    load_tree(DirectoryTree(path))
+    typer.echo("Configuración válida.")
+
+
+@config_app.command("show")
+def config_show(config_repo: ConfigRepo, config_ref: ConfigRef) -> None:
+    """Carga la configuración de un tag, igual que una instancia al arrancar."""
+    pinned = load_pinned(config_repo, config_ref)
+    typer.echo(f"{pinned.ref} → {pinned.sha}")
+    for repo in pinned.config.repos.repos:
+        typer.echo(f"{repo.name}: modo {repo.mode}, stack {repo.stack}")
+
+
+@mode_app.command("kill")
+def mode_kill(
+    reason: Annotated[str, typer.Option(help="Motivo")] = "activado por el operador",
+    state_dir: StateDir = DEFAULT_STATE,
+) -> None:
+    """Detiene toda escritura de las instancias que comparten este directorio de estado."""
+    State(state_dir).override.engage(reason, utc_now())
+    typer.echo("Kill switch ACTIVO.")
+
+
+@mode_app.command("resume")
+def mode_resume(
+    config_repo: ConfigRepo,
+    state_dir: StateDir = DEFAULT_STATE,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+) -> None:
+    """Quita el freno local. Si el flag de la config sigue activo, Fragua sigue detenida."""
+    state = State(state_dir)
+    state.override.release()
+    _switch(state, config_repo, live_branch, remote).ensure_inactive()
+    typer.echo("Kill switch inactivo: cada repo vuelve a su modo.")
+
+
+@mode_app.command("status")
+def mode_status(
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef,
+    state_dir: StateDir = DEFAULT_STATE,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+) -> None:
+    """Muestra el kill switch y el modo de cada repo."""
+    config = load_pinned(config_repo, config_ref).config
+    reason = _switch(State(state_dir), config_repo, live_branch, remote).active_reason()
+    typer.echo(f"Kill switch: {f'ACTIVO ({reason})' if reason else 'inactivo'}")
+    for repo in config.repos.repos:
+        typer.echo(f"{repo.name}: {repo.mode}")
+
+
+@mode_app.command("drill")
+def mode_drill(
+    config_repo: ConfigRepo,
+    state_dir: StateDir = DEFAULT_STATE,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+    yes: Annotated[bool, typer.Option("--yes", help="No pedir confirmación")] = False,
+) -> None:
+    """Simulacro mensual: activa el freno real, comprueba que bloquea y lo quita."""
+    if not yes:
+        typer.confirm("El simulacro detiene de verdad las corridas en curso. ¿Seguir?", abort=True)
+    state = State(state_dir)
+    switch = _switch(state, config_repo, live_branch, remote)
+    result = run_drill(state.override, switch, state.drills, utc_now)
+    typer.echo(f"Simulacro {'exitoso' if result.passed else 'FALLIDO'}: {result.detail}")
+    if not result.passed:
+        raise typer.Exit(1)
+
+
+@budget_app.command("status")
+def budget_status(
+    repo: Annotated[str, typer.Option(help="owner/repo")],
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef,
+    issue: Annotated[int | None, typer.Option(help="Solo este issue")] = None,
+    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    state_dir: StateDir = DEFAULT_STATE,
+) -> None:
+    """Gasto, límite y remanente de cada nivel."""
+    config = load_pinned(config_repo, config_ref).config
+    entry = config.repo(repo)
+    entries = JsonlBudgetLedger(state_dir / "ledger", instance_id).entries()
+    issues: list[int | None] = [issue]
+    if issue is None:
+        spent_on = {e.issue for e in entries if e.repo.lower() == entry.name.lower()}
+        issues = [*sorted(number for number in spent_on if number is not None)] or [None]
+    now = utc_now()
+    typer.echo(f"{'nivel':<9} {'clave':<32} {'gasto':>12} {'límite':>12} {'resta':>12}  estado")
+    shown: set[tuple[str, str]] = set()
+    for number in issues:
+        scope = Scope(entry.name, instance_id, number)
+        for s in evaluate(entries, config.policies.budget, entry, scope, now).levels:
+            if (s.level, s.key) in shown:
+                continue
+            shown.add((s.level, s.key))
+            typer.echo(
+                f"{s.level:<9} {s.key:<32} {s.spent:>12.4f} {s.limit:>12.4f} "
+                f"{s.remaining:>12.4f}  {s.action}"
+            )
+
+
+@app.command("summary")
+def summary(
+    config_repo: ConfigRepo, config_ref: ConfigRef, state_dir: StateDir = DEFAULT_STATE
+) -> None:
+    """Resumen diario: costo consolidado de todas las instancias y avisos."""
+    config = load_pinned(config_repo, config_ref).config
+    now = utc_now()
+    zone = ZoneInfo(config.policies.budget.timezone)
+    today = now.astimezone(zone).date()
+    costs: dict[str, Decimal] = {}
+    for event in read_traces(state_dir / "traces", lambda kind, at: _warn(f"{kind}: {at}")):
+        if event.ts.astimezone(zone).date() == today:
+            costs[event.instance_id] = costs.get(event.instance_id, Decimal(0)) + event.cost_usd
+    typer.echo(f"Costo del {today}: {sum(costs.values(), Decimal(0)):.4f} USD")
+    for instance, cost in sorted(costs.items()):
+        typer.echo(f"  {instance}: {cost:.4f} USD")
+    last_drill = State(state_dir).drills.last_success()
+    if notice := overdue_notice(last_drill, now, config.modes.drill_max_age_days):
+        typer.echo(f"AVISO: {notice}")
+
+
+@evals_app.command("example")
+def evals_example(target: Annotated[Path, typer.Argument(help="Carpeta nueva")]) -> None:
+    """Crea un dataset de ejemplo completo, para probar sin usar repos propios."""
+    create_example_dataset(target)
+    typer.echo(f"Dataset de ejemplo creado en {target}.")
+
+
+@evals_app.command("run")
+def evals_run(
+    config_repo: ConfigRepo,
+    config_ref: Annotated[str, typer.Option(help="Tag o SHA completo de fragua-config")],
+    dataset: Annotated[Path, typer.Option(envvar="FRAGUA_EVALS_DIR", help="Clon de fragua-evals")],
+    repeat: Annotated[int | None, typer.Option(min=1, help="Por defecto, el de la config")] = None,
+    agents: Annotated[str, typer.Option(help="`reference` o `paquete.modulo:fabrica`")] = REFERENCE,
+    reports: Reports = DEFAULT_REPORTS,
+) -> None:
+    """Corre los evals y guarda el reporte en JSON y Markdown."""
+    pinned = load_candidate(config_repo, config_ref)
+    data = load_dataset(dataset)
+    if git(dataset, "status", "--porcelain", "--", ".").strip():
+        raise FraguaError(f"{dataset} tiene cambios sin commitear: el eval no sería reproducible")
+    report = run_evals(
+        data,
+        load_agents(agents, data),
+        HostCommandRunner(),
+        agents_name=agents,
+        dataset_version=git(dataset, "rev-parse", "HEAD").strip(),
+        config_ref=config_ref,
+        config_sha=pinned.sha,
+        repeat=repeat or pinned.config.policies.evals.repeat,
+        clock=utc_now,
+    )
+    path = save_report(report, reports)
+    typer.echo(to_markdown(report))
+    typer.echo(f"Reporte: {path}")
+    if agents == REFERENCE:
+        _warn("Los agentes de referencia validan el dataset y el harness; no miden a Fragua.")
+
+
+@evals_app.command("gate")
+def evals_gate(
+    config_repo: ConfigRepo,
+    candidate: Annotated[str, typer.Option(help="Tag o SHA completo")],
+    baseline: Annotated[str | None, typer.Option(help="Tag vigente")] = None,
+    reports: Reports = DEFAULT_REPORTS,
+) -> None:
+    """Compara el candidato con la línea base; falla si algún KPI empeora más que su margen."""
+    candidate_sha = resolve_candidate(config_repo, candidate)
+    if baseline is None and git(config_repo, "tag", "--list").strip():
+        raise FraguaError(
+            "falta --baseline: solo el primer tag de fragua-config se publica sin línea base"
+        )
+    baseline_sha = resolve_tag(config_repo, baseline) if baseline else None
+    # Los márgenes salen de la línea base: un candidato no puede aflojar su propio gate.
+    margins = load_candidate(config_repo, baseline_sha or candidate_sha).config.policies.evals
+    problems = compare(
+        load_report(reports, baseline_sha) if baseline_sha else None,
+        load_report(reports, candidate_sha),
+        margins.margins,
+    )
+    if problems:
+        revoke_gate(reports, candidate_sha)
+        for problem in problems:
+            _warn(f"FALLA {problem}")
+        raise typer.Exit(1)
+    typer.echo(f"Gate aprobado: {save_gate(reports, candidate_sha, baseline_sha, utc_now)}")
+
+
+@evals_app.command("check-gate")
+def evals_check_gate(
+    sha: Annotated[str, typer.Argument(help="SHA que se quiere publicar")],
+    reports: Reports = DEFAULT_REPORTS,
+) -> None:
+    """Falla si ese SHA no tiene un gate exitoso."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise FraguaError("se espera un SHA completo")
+    require_gate(reports, sha)
+    typer.echo(f"{sha}: gate aprobado.")
+
+
+def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
+    try:
+        app()
+    except FraguaError as exc:
+        _warn(f"Error: {exc}")
+        raise SystemExit(1) from exc

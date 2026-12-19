@@ -6,12 +6,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from sf.cli.main import app
-from sf.config.loader import load_pinned
-from sf.config.models import Mode
-from sf.evals.report import EvalReport, Kpi
-from sf.gitio import git
-from sf.scaffold import TEMPLATES, create_example_dataset, example_cases
+from fragua.cli.main import app
+from fragua.config.loader import load_pinned
+from fragua.config.models import Mode
+from fragua.evals.report import EvalReport, Kpi
+from fragua.gitio import git
+from fragua.scaffold import TEMPLATES, create_example_dataset, example_cases
 from tests.conftest import commit_all
 
 
@@ -53,7 +53,7 @@ def test_wheel_carries_every_template(tmp_path: Path) -> None:
         for path in TEMPLATES.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
-    assert "sf/templates/sf-config/.github/workflows/validate.yml" in expected
+    assert "fragua/templates/fragua-config/.github/workflows/validate.yml" in expected
     assert expected <= names
 
 

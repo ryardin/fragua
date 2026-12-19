@@ -212,6 +212,55 @@ wheels = [
 ]
 
 [[package]]
+name = "fragua"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "structlog" },
+    { name = "typer" },
+    { name = "tzdata" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "diff-cover" },
+    { name = "hatchling" },
+    { name = "hypothesis" },
+    { name = "mutmut", marker = "sys_platform != 'win32'" },
+    { name = "pyright" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+    { name = "types-pyyaml" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = "==0.29.0" },
+    { name = "pydantic", specifier = "==2.14.4" },
+    { name = "pyyaml", specifier = "==6.0.5" },
+    { name = "structlog", specifier = "==26.1.0" },
+    { name = "typer", specifier = "==0.29.5" },
+    { name = "tzdata", specifier = "==2026.6" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "diff-cover", specifier = "==12.0.0" },
+    { name = "hatchling", specifier = "==1.27.0" },
+    { name = "hypothesis", specifier = "==6.177.1" },
+    { name = "mutmut", marker = "sys_platform != 'win32'", specifier = "==3.10.0" },
+    { name = "pyright", specifier = "==1.1.414" },
+    { name = "pytest", specifier = "==9.2.0" },
+    { name = "pytest-cov", specifier = "==7.1.0" },
+    { name = "ruff", specifier = "==0.17.8" },
+    { name = "types-pyyaml", specifier = "==6.0.12.20261217" },
+]
+
+[[package]]
 name = "h11"
 version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -933,55 +982,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/38/50/8c780488db26e8f51af91465bda6ee224522248dc5220b282791dacbbe5e/setproctitle-1.3.8-cp315-cp315t-musllinux_1_2_ppc64le.whl", hash = "sha256:7855290194637a3c5a2e37c423efbf5813fde97a6b63ab99feade5e05d73dc6c", size = 36094, upload-time = "2026-10-01T21:09:06.67Z" },
     { url = "https://files.pythonhosted.org/packages/b1/e6/13d541653607b3b7232dc9f8baae05b24112ac9a3756c3653903c624c4a9/setproctitle-1.3.8-cp315-cp315t-musllinux_1_2_riscv64.whl", hash = "sha256:8c0a7753f5ddaf0ecd1fc8df3e2106611d4290f0508e643e723cb5000b7d6c2f", size = 33148, upload-time = "2026-10-01T21:09:09.064Z" },
     { url = "https://files.pythonhosted.org/packages/42/94/f3e16c3a7949fa28a777aa30830bf89098026e13669144b0ec1b147f17f4/setproctitle-1.3.8-cp315-cp315t-musllinux_1_2_x86_64.whl", hash = "sha256:97b35b15f81363a314baca76674c19027dce19eed1590abd51c2d285830efd50", size = 34488, upload-time = "2026-10-01T21:09:11.756Z" },
-]
-
-[[package]]
-name = "sf"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "httpx" },
-    { name = "pydantic" },
-    { name = "pyyaml" },
-    { name = "structlog" },
-    { name = "typer" },
-    { name = "tzdata" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "diff-cover" },
-    { name = "hatchling" },
-    { name = "hypothesis" },
-    { name = "mutmut", marker = "sys_platform != 'win32'" },
-    { name = "pyright" },
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "ruff" },
-    { name = "types-pyyaml" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "httpx", specifier = "==0.29.0" },
-    { name = "pydantic", specifier = "==2.14.4" },
-    { name = "pyyaml", specifier = "==6.0.5" },
-    { name = "structlog", specifier = "==26.1.0" },
-    { name = "typer", specifier = "==0.29.5" },
-    { name = "tzdata", specifier = "==2026.6" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "diff-cover", specifier = "==12.0.0" },
-    { name = "hatchling", specifier = "==1.27.0" },
-    { name = "hypothesis", specifier = "==6.177.1" },
-    { name = "mutmut", marker = "sys_platform != 'win32'", specifier = "==3.10.0" },
-    { name = "pyright", specifier = "==1.1.414" },
-    { name = "pytest", specifier = "==9.2.0" },
-    { name = "pytest-cov", specifier = "==7.1.0" },
-    { name = "ruff", specifier = "==0.17.8" },
-    { name = "types-pyyaml", specifier = "==6.0.12.20261217" },
 ]
 
 [[package]]
