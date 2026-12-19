@@ -10,6 +10,7 @@ SUPPORTED_VERSIONS: Final[Mapping[str, frozenset[int]]] = {
     "global_policies": frozenset({1}),
     "routing_rules": frozenset({1}),
     "modes": frozenset({1}),
+    "codegen": frozenset({1}),
     "trace_event": frozenset({1}),
     "budget_entry": frozenset({1}),
     "kill_switch": frozenset({1}),

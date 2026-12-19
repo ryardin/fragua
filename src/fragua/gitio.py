@@ -14,20 +14,34 @@ class GitError(FraguaError):
 
 
 def git(repo: Path, *args: str, timeout: float = 60, env: Mapping[str, str] | None = None) -> str:
+    output = git_bytes(repo, *args, timeout=timeout, env=env)
+    return output.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def git_bytes(
+    repo: Path,
+    *args: str,
+    timeout: float = 60,
+    env: Mapping[str, str] | None = None,
+    stdin: bytes = b"",
+    accept: tuple[int, ...] = (0,),
+) -> bytes:
+    """Salida exacta, sin decodificar. `accept` son los códigos que no significan error."""
     try:
         result = subprocess.run(
             ["git", "-C", str(repo), *args],
+            input=stdin,
             capture_output=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
             check=False,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(f"git {args[0]} en {repo}: {exc}") from exc
-    if result.returncode != 0:
-        raise GitError(f"git {args[0]} en {repo}: {result.stderr.strip()}")
+    if result.returncode not in accept:
+        raise GitError(
+            f"git {args[0]} en {repo}: {result.stderr.decode('utf-8', 'replace').strip()}"
+        )
     return result.stdout
 
 

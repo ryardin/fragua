@@ -104,10 +104,18 @@ class EvalPolicy(StrictModel):
     margins: EvalMargins
 
 
+class CoderPolicy(StrictModel):
+    max_retries: Annotated[int, Field(ge=0)] = 2
+    """Correcciones después de una verificación fallida."""
+    max_steps: Annotated[int, Field(ge=1)] = 60
+    """Llamadas al modelo por pedido."""
+
+
 class GlobalPoliciesFile(StrictModel):
     schema_version: int
     budget: BudgetPolicy
     evals: EvalPolicy
+    coder: CoderPolicy = CoderPolicy()
 
 
 class ModelEntry(StrictModel):
@@ -125,11 +133,23 @@ class ModelEntry(StrictModel):
         return self
 
 
+class ToolName(StrEnum):
+    READ = "leer"
+    LIST = "listar"
+    SEARCH = "buscar"
+    EDIT = "editar"
+    CREATE = "crear"
+    DELETE = "borrar"
+    EXECUTE = "ejecutar"
+
+
 class RoleRoute(StrictModel):
     model: str
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     """Cuánto razona el modelo; sin definir, el valor por defecto del proveedor."""
     max_output_tokens: Annotated[int, Field(ge=1)] = 16000
+    tools: tuple[ToolName, ...] = ()
+    """Lo único que puede usar el agente. No cambia durante una corrida."""
 
 
 class RoutingRulesFile(StrictModel):
