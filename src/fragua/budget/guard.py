@@ -95,16 +95,18 @@ class BudgetGuard:
         self, run: RunContext, model: str, input_tokens: int, max_output_tokens: int
     ) -> None:
         """Se llama antes de cada llamada, con el máximo de tokens que podría consumir."""
-        prices = self._prices(model)
-        # Todavía no se sabe qué parte irá a caché, y escribirla cuesta más que la entrada común.
-        input_price = max(prices.input_usd_per_mtok, prices.cache_write_usd_per_mtok or Decimal(0))
-        cost = model_cost(input_tokens, max_output_tokens, input_price, prices.output_usd_per_mtok)
-        decision = self._evaluate(run, cost)
+        decision = self._evaluate(run, self.worst_cost(model, input_tokens, max_output_tokens))
         if decision.action is Action.PAUSE:
             error = BudgetExceeded(decision)
             run.emit("budget_paused", {"levels": [s.level.value for s in error.blocking]})
             self.pauser.pause(run, str(error))
             raise error
+
+    def worst_cost(self, model: str, input_tokens: int, max_output_tokens: int) -> Decimal:
+        prices = self._prices(model)
+        # Todavía no se sabe qué parte irá a caché, y escribirla cuesta más que la entrada común.
+        input_price = max(prices.input_usd_per_mtok, prices.cache_write_usd_per_mtok or Decimal(0))
+        return model_cost(input_tokens, max_output_tokens, input_price, prices.output_usd_per_mtok)
 
     def record_model_call(
         self,

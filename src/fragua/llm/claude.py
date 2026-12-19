@@ -20,6 +20,7 @@ from fragua.llm.messages import (
     Reply,
     ToolCall,
     ToolResults,
+    UnusableReply,
     Usage,
     UserMessage,
 )
@@ -124,7 +125,7 @@ def _reply(message: anthropic.types.Message) -> Reply:
     stop = _STOPS.get(message.stop_reason or "")
     usage = _usage(message.usage)
     if stop is None:
-        raise ModelInterrupted(f"el modelo se detuvo por `{message.stop_reason}`", usage)
+        raise UnusableReply(f"el modelo se detuvo por `{message.stop_reason}`", usage)
     return Reply(
         text="".join(block.text for block in message.content if block.type == "text"),
         tool_calls=tuple(

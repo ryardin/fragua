@@ -1,6 +1,7 @@
 """El Coder: lee el pedido, modifica el código y corrige hasta pasar la verificación."""
 
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -35,6 +36,13 @@ Si el pedido no se puede resolver o le falta información imprescindible, no cam
 por qué."""
 
 
+_LISTED_FILES: Final = 300
+
+
+class StepLimit(FraguaError):
+    pass
+
+
 class Status(StrEnum):
     SOLVED = "resuelto"
     NO_CHANGES = "sin-cambios"
@@ -67,13 +75,32 @@ class Outcome:
     files: tuple[str, ...]
     """Archivos que cambia, incluidos los borrados."""
     attempts: tuple[Attempt, ...]
+    error: FraguaError | None = None
+    """Qué la interrumpió, si no terminó."""
 
 
-def _request(task: Task, baseline: CommandResult) -> UserMessage:
+def _overview(paths: Sequence[str]) -> tuple[str, Untrusted]:
+    """Los archivos del repo; si son demasiados, cuántos hay en cada carpeta principal."""
+    origin = "archivos del repo"
+    if len(paths) <= _LISTED_FILES:
+        return "Archivos del repo:", Untrusted("\n".join(paths), origin)
+    folders = Counter(f"{path.split('/')[0]}/" if "/" in path else path for path in paths)
+    lines = [
+        f"{name} ({count} archivos)" if name.endswith("/") else name
+        for name, count in sorted(folders.items())
+    ]
+    return (
+        f"El repo tiene {len(paths)} archivos. En la raíz hay:",
+        Untrusted("\n".join(lines[:_LISTED_FILES]), origin),
+    )
+
+
+def _request(task: Task, baseline: CommandResult, paths: Sequence[str]) -> UserMessage:
     parts: list[str | Untrusted] = [
         "Resolvé este pedido:",
         Untrusted(f"{task.title}\n\n{task.body}".strip(), task.origin),
         f"Los tests se corren con `{task.test_command}`.",
+        *_overview(paths),
     ]
     if baseline.exit_code != 0:
         parts += [
@@ -95,18 +122,19 @@ class Coder:
         self, run: RunContext, task: Task, toolbox: Toolbox, baseline: CommandResult, verify: Verify
     ) -> Outcome:
         attempts: list[Attempt] = []
+        error: FraguaError | None = None
         try:
             status, detail = self._work(run, task, toolbox, baseline, verify, attempts)
         except FraguaError as exc:
             # Presupuesto, modelo, sandbox o freno: se conserva lo hecho hasta acá.
-            status, detail = Status.INTERRUPTED, str(exc)
+            status, detail, error = Status.INTERRUPTED, str(exc), exc
         run.emit("coder_finished", {"status": status.value, "attempts": len(attempts)})
         if status is Status.EXHAUSTED:
             run.emit("needs_human_decision", {"attempts": [a.summary[:500] for a in attempts]})
         draft = toolbox.bench.draft
         written, deleted = draft.changes(draft.base)
         files = tuple(sorted((*written, *deleted)))
-        return Outcome(status, detail, draft.diff(), files, tuple(attempts))
+        return Outcome(status, detail, draft.diff(), files, tuple(attempts), error)
 
     def _work(
         self,
@@ -117,8 +145,8 @@ class Coder:
         verify: Verify,
         attempts: list[Attempt],
     ) -> tuple[Status, str]:
-        messages: list[Message] = [_request(task, baseline)]
         draft = toolbox.bench.draft
+        messages: list[Message] = [_request(task, baseline, draft.paths())]
         for _ in range(self.policy.max_steps):
             self.check_allowed()
             reply = self.router.call(run, SYSTEM, tuple(messages), toolbox.tools())
@@ -145,7 +173,7 @@ class Coder:
                     )
                 )
             )
-        raise FraguaError(
+        raise StepLimit(
             f"el Coder llegó al límite de {self.policy.max_steps} pasos "
             "(`coder.max_steps` en global_policies.yaml)"
         )

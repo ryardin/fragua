@@ -19,6 +19,7 @@ from fragua.llm.messages import (
     Reply,
     ToolCall,
     ToolResults,
+    UnusableReply,
     Usage,
     UserMessage,
 )
@@ -231,7 +232,7 @@ class CompatibleProvider:
         if message.get("refusal"):
             stop = "refused"
         if stop is None:
-            raise ModelInterrupted(f"el modelo se detuvo por `{choice.finish_reason}`", usage)
+            raise UnusableReply(f"el modelo se detuvo por `{choice.finish_reason}`", usage)
         if stop in ("done", "tools"):
             stop = "tools" if calls else "done"
         text = _text(message["content"])

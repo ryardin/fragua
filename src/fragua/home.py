@@ -25,6 +25,14 @@ class Home:
     def proposals(self) -> Path:
         return self.root / "proposals"
 
+    @property
+    def measurements(self) -> Path:
+        return self.root / "measurements"
+
+    @property
+    def example_dataset(self) -> Path:
+        return self.root / "example-dataset"
+
     def source_of(self, repo: str) -> Path:
         """Copia del repo conectado. GitHub no distingue mayúsculas en `owner/repo`."""
         return self.root / "repos" / repo.lower().replace("/", "__") / "source.git"

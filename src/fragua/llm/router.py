@@ -2,8 +2,8 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
-from fragua.budget.guard import BudgetGuard
 from fragua.config.models import ModelEntry, RoleRoute, RoutingRulesFile
 from fragua.llm.messages import (
     Message,
@@ -14,6 +14,7 @@ from fragua.llm.messages import (
     Reply,
     Tool,
     ToolResults,
+    UnusableReply,
     Usage,
     UserMessage,
 )
@@ -23,6 +24,25 @@ from fragua.obs.trace import RunContext
 
 class RoutingError(ModelError):
     pass
+
+
+class CallBudget(Protocol):
+    def authorize_model_call(
+        self, run: RunContext, model: str, input_tokens: int, max_output_tokens: int
+    ) -> None:
+        """Lanza un error si la llamada podría superar un límite."""
+        ...
+
+    def record_model_call(
+        self,
+        run: RunContext,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        *,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+    ) -> object: ...
 
 
 def route_for(rules: RoutingRulesFile, role: str) -> tuple[RoleRoute, ModelEntry]:
@@ -44,7 +64,7 @@ def provider_for(providers: Mapping[str, ModelProvider], entry: ModelEntry) -> M
 class ModelRouter:
     rules: RoutingRulesFile
     providers: Mapping[str, ModelProvider]
-    budget: BudgetGuard
+    budget: CallBudget
 
     def call(
         self, run: RunContext, system: str, messages: Sequence[Message], tools: Sequence[Tool] = ()
@@ -76,10 +96,10 @@ class ModelRouter:
             raise
         self._record(run, route.model, reply.usage)
         if reply.stop == "refused":
-            raise ModelError(f"{route.model} se negó a responder por sus reglas de seguridad")
+            raise UnusableReply(f"{route.model} se negó a responder por sus reglas de seguridad")
         if reply.stop == "truncated":
             # Puede traer pedidos de herramientas a medio escribir: no se usa nada.
-            raise ModelError(
+            raise UnusableReply(
                 f"la respuesta de {route.model} superó el límite de {route.max_output_tokens} "
                 "tokens (`max_output_tokens` en routing_rules.yaml) o el contexto del modelo"
             )

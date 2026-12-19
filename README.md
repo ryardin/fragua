@@ -87,6 +87,22 @@ fragua model check --role coder    # comprueba la clave y el modelo, sin gastar
 
 Los agentes envían al proveedor el pedido y las partes del código que necesiten. Fragua no guarda las claves ni las pasa al contenedor donde corre el código.
 
+### Probar qué tan bien resuelve un modelo
+
+`fragua evals measure` le da al modelo del Coder 20 issues de ejemplo con solución conocida y cuenta cuántos resuelve:
+
+```sh
+fragua evals measure --max-usd 1 --cases 3    # una prueba corta, con los 3 primeros
+fragua evals measure --max-usd 5              # los 20; los ya hechos no se repiten
+```
+
+- **Cuenta como resuelto** si pasa los tests del proyecto y además otros que el modelo no ve.
+- **`--max-usd` es el tope de toda la medición.** Los límites de tu configuración también valen. Si el modelo es gratuito, no hace falta.
+- **Si se corta** por la cuota del proveedor, la conexión o Ctrl+C, repetí el mismo comando: sigue desde el último issue terminado.
+- **Para comparar modelos,** elegí otro con `fragua model use` y medí de nuevo. Cada medición se guarda aparte, en `~/.fragua/measurements/`, con su informe y los cambios propuestos.
+
+Los issues de ejemplo son chicos: sirven para comparar modelos, no para saber cuántos resolvería en tu repo. Para eso, pasá tus propios casos con `--dataset`.
+
 ### Repos privados
 
 Creá en GitHub un [token de acceso *fine-grained*](https://github.com/settings/personal-access-tokens/new) limitado a ese repo, con permiso de **solo lectura** sobre *Contents* e *Issues*, y guardalo en la variable de entorno `FRAGUA_GITHUB_TOKEN`. Fragua no lo escribe en disco.
@@ -100,6 +116,8 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | `~/.fragua/config/` | Tu configuración: repos conectados, límites de gasto y modelos. Es un repo git, y cada cambio se usa una vez commiteado |
 | `~/.fragua/repos/owner__repo/` | La copia del código que usa Fragua |
 | `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe y diff |
+| `~/.fragua/measurements/` | Las mediciones de `fragua evals measure` |
+| `~/.fragua/example-dataset/` | Los issues de ejemplo con los que mide |
 | `~/.fragua/state/` | Historial, costos y kill switch |
 
 En Windows, `~` es `C:\Users\<usuario>`. Para usar otra ubicación, definí la variable `FRAGUA_HOME`.
@@ -125,10 +143,11 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua budget status --repo owner/repo` | Muestra gasto, límite y remanente por nivel |
 | `fragua summary` | Resumen diario de costo y avisos |
 | `fragua evals example <carpeta>` | Crea el dataset de ejemplo |
+| `fragua evals measure` | Mide cuántos issues resuelve el modelo del Coder |
 | `fragua evals run` | Corre los evals y guarda el reporte |
 | `fragua evals gate` / `fragua evals check-gate` | Compara con la línea base / exige un gate exitoso para un SHA |
 
-Los evals corren los comandos de cada caso en tu máquina, sin sandbox: usá solo casos de confianza.
+`fragua evals run` corre los comandos de cada caso en tu máquina, sin sandbox: usá solo casos de confianza.
 
 Opciones comunes, también como variables de entorno: `--config-repo` (`FRAGUA_CONFIG_REPO`), `--state-dir` (`FRAGUA_STATE_DIR`) y `--remote` (`FRAGUA_CONFIG_REMOTE`). Para que el flag `kill_switch` llegue desde GitHub hay que definir el remoto (por ejemplo `origin`); sin él se lee la rama local.
 
