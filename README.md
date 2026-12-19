@@ -79,6 +79,7 @@ fragua model use gemini/gemini-helium --input-price 1.50 --output-price 7.50
 fragua model check --role coder    # comprueba la clave y el modelo, sin gastar
 ```
 
+- **Si la clave falta, quedó mal pegada o el proveedor la rechaza,** `fragua model check` te dice qué pasó y qué hacer, sin mostrarla.
 - **El modelo tiene que poder usar herramientas** (*tool calling* o *function calling*). La calidad de las propuestas depende mucho del modelo: los chicos, como los que entran en una PC común, suelen fallar.
 - **Límites de gasto:** antes de cada llamada, Fragua calcula su costo máximo con los precios que indicaste y no la hace si supera alguno de tus límites. Esos precios no se actualizan solos. Poné también un límite en la cuenta del proveedor.
 - **Planes gratuitos:** indicá `--input-price 0 --output-price 0`. Suelen permitir pocas llamadas o pocos tokens por minuto y por día, y cada issue necesita varias llamadas. Si el proveedor rechaza el pedido por su tamaño, bajá `max_output_tokens` en `routing_rules.yaml`. Algunos proveedores usan lo que les enviás para mejorar sus productos, como el [plan gratuito de Gemini](https://ai.google.dev/gemini-api/terms): revisá las condiciones antes de usarlos con código privado.
