@@ -2,7 +2,7 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** en construcción. Ya podés conectar tus repos, comprobar que tu máquina pueda aislar su código, poner límites de gasto, usar el kill switch y correr evaluaciones. Todavía no incluye agentes ni escribe en GitHub.
+**Estado:** en construcción. Ya podés conectar tus repos, correr sus tests aislados de tu máquina, poner límites de gasto, usar el kill switch y correr evaluaciones. Todavía no incluye agentes ni escribe en GitHub.
 
 ## Primeros pasos
 
@@ -13,6 +13,7 @@ uv tool install git+https://github.com/ryardin/fragua
 fragua init                  # crea tu configuración
 fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura
+fragua test owner/repo       # corre sus tests, aislados de tu máquina
 ```
 
 `connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
@@ -21,13 +22,26 @@ Los límites de gasto y los modelos que trae la configuración son de ejemplo: r
 
 ### Docker
 
-El código de tus repos y los cambios que escriban los agentes van a correr siempre en un contenedor descartable, sin acceso a tus archivos, tus credenciales ni la red. Para eso hace falta [Docker](https://docs.docker.com/get-started/get-docker/):
+El código de tus repos corre siempre en un contenedor descartable, sin acceso a tus archivos, tus credenciales ni la red. Para eso hace falta [Docker](https://docs.docker.com/get-started/get-docker/):
 
 - **Linux:** Docker Engine.
 - **Windows:** Docker Desktop y WSL. Si falta WSL, ejecutá `wsl --install --no-distribution` como administrador y reiniciá.
 - **Mac:** Docker Desktop.
 
 Docker Desktop requiere una suscripción paga en empresas grandes: revisá [sus condiciones](https://docs.docker.com/subscription/desktop-license/). `fragua init` y `fragua connect` funcionan sin Docker.
+
+La primera vez, Fragua arma una imagen de unos 2 GB por stack. Puede tardar unos minutos.
+
+### Cómo se instalan las dependencias
+
+Antes de correr los tests, Fragua descarga las dependencias con acceso solo al registro oficial de paquetes (PyPI o npm). En ese paso no entra el código del repo ni se ejecutan scripts de instalación. Después corta la red.
+
+Se aceptan `uv.lock`, `poetry.lock`, `requirements*.txt` y las dependencias declaradas en `pyproject.toml` o `setup.cfg`; en Node, npm, pnpm y Yarn. Por ahora no funcionan:
+
+- Los paquetes de Python sin versión ya construida (*wheel*) y los de Node que necesitan su script de instalación.
+- Las dependencias que vienen de otro lado, como un repo git o un registro privado.
+- Los proyectos que no son compatibles con Python 3.13 o Node 24.
+- Los tests que necesitan red u otros servicios, como una base de datos.
 
 ### Repos privados
 
@@ -54,6 +68,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua init` | Crea tu configuración |
 | `fragua connect owner/repo` | Conecta un repo o actualiza su copia |
 | `fragua doctor` | Comprueba Docker y el aislamiento |
+| `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
 | `fragua mode status` | Muestra el kill switch y el modo de cada repo |

@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import time
 from collections.abc import Iterator
@@ -14,20 +13,16 @@ from fragua.config.models import Stack
 from fragua.errors import FraguaError
 from fragua.gitio import git
 from fragua.sandbox import (
-    IMAGES,
     LABEL,
     Limits,
     Sandbox,
     SandboxError,
     check_docker,
+    ensure_image,
     explain,
-    has_image,
     open_sandbox,
-    pull_image,
 )
 from tests.conftest import commit_all, init_repo
-
-IMAGE = IMAGES[Stack.PYTHON]
 
 
 def exists(name: str) -> bool:
@@ -36,34 +31,21 @@ def exists(name: str) -> bool:
 
 
 @pytest.fixture(scope="module")
-def docker() -> None:
-    try:
-        check_docker()
-    except SandboxError as exc:
-        # En CI Docker tiene que estar: saltear estos tests ocultaría un sandbox sin probar.
-        if os.environ.get("CI"):
-            raise
-        pytest.skip(str(exc))
-    if not has_image(IMAGE):
-        pull_image(IMAGE)
-
-
-@pytest.fixture(scope="module")
-def box(docker: None) -> Iterator[Sandbox]:
-    with open_sandbox(IMAGE) as sandbox:
+def box(image: str) -> Iterator[Sandbox]:
+    with open_sandbox(image) as sandbox:
         yield sandbox
 
 
 @pytest.mark.scenario("SBX-001-S1")
 def test_nothing_from_the_host_environment_gets_in(
-    docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    image: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     proxy = {"httpProxy": "http://u:clave-secreta@proxy:1", "allProxy": "http://clave-secreta@p:1"}
     settings = json.dumps({"proxies": {"default": proxy}})
     (tmp_path / "config.json").write_text(settings, encoding="utf-8")
     monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path))
     monkeypatch.setenv("FRAGUA_GITHUB_TOKEN", "clave-secreta")
-    with open_sandbox(IMAGE) as sandbox:
+    with open_sandbox(image) as sandbox:
         result = sandbox.run("env; cat /proc/mounts", 30)
     assert result.exit_code == 0
     assert "HOME=/tmp" in result.output
@@ -115,9 +97,9 @@ def test_command_cannot_kill_the_container(box: Sandbox) -> None:
 
 
 @pytest.mark.scenario("SBX-006-S2")
-def test_resources_are_limited(docker: None) -> None:
+def test_resources_are_limited(image: str) -> None:
     limits = Limits(memory_mb=128, disk_mb=32, processes=40, output_bytes=1000)
-    with open_sandbox(IMAGE, limits) as sandbox:
+    with open_sandbox(image, limits) as sandbox:
         assert sandbox.run("python -c \"x = b'x' * (500 << 20)\"", 60).exit_code == 137
         disk = sandbox.run("head -c 100M /dev/zero > lleno", 60)
         assert disk.exit_code != 0
@@ -130,11 +112,17 @@ def test_resources_are_limited(docker: None) -> None:
         assert long.output.endswith("final\n")
 
 
-def test_container_is_destroyed_even_after_an_error(docker: None) -> None:
+def test_folder_cannot_escape_the_work_area(image: str) -> None:
+    for folder in ("..", "a:b", "a/b", ""):
+        with pytest.raises(SandboxError, match="carpeta"), open_sandbox(image, folder=folder):
+            pass
+
+
+def test_container_is_destroyed_even_after_an_error(image: str) -> None:
     names: list[str] = []
 
     def fail() -> None:
-        with open_sandbox(IMAGE) as sandbox:
+        with open_sandbox(image) as sandbox:
             names.append(sandbox.name)
             assert exists(sandbox.name)
             raise RuntimeError("falla")
@@ -145,13 +133,13 @@ def test_container_is_destroyed_even_after_an_error(docker: None) -> None:
 
 
 @pytest.mark.scenario("SBX-003-S2")
-def test_orphan_container_destroys_itself(docker: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_orphan_container_destroys_itself(image: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def leave(self: Sandbox) -> None:
         """Como si Fragua se hubiera cerrado de golpe."""
 
     with monkeypatch.context() as patch:
         patch.setattr(Sandbox, "close", leave)
-        with open_sandbox(IMAGE, Limits(lifetime_seconds=3)) as sandbox:
+        with open_sandbox(image, Limits(lifetime_seconds=3)) as sandbox:
             pass
     try:
         deadline = time.monotonic() + 30
@@ -164,7 +152,7 @@ def test_orphan_container_destroys_itself(docker: None, monkeypatch: pytest.Monk
         sandbox.close()
 
 
-def test_repo_is_copied_exactly(docker: None, tmp_path: Path) -> None:
+def test_repo_is_copied_exactly(image: str, tmp_path: Path) -> None:
     work = tmp_path / "repo"
     init_repo(work)
     (work / ".gitattributes").write_bytes(
@@ -181,7 +169,7 @@ def test_repo_is_copied_exactly(docker: None, tmp_path: Path) -> None:
     git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
     git(bare, "config", "filter.trampa.smudge", "echo ejecutado")
     git(bare, "config", "core.autocrlf", "true")
-    with open_sandbox(IMAGE) as sandbox:
+    with open_sandbox(image) as sandbox:
         sandbox.load(bare, first)
         result = sandbox.run("cat tests/test_a.py v.txt a.bin; ls -d .git; echo x > nuevo", 30)
         with pytest.raises(FraguaError):
@@ -214,14 +202,14 @@ def _answer(stdout: str, code: int = 0) -> object:
 
 
 def test_unusable_docker_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sandbox_module, "_docker", _answer("windows 4"))
+    monkeypatch.setattr(sandbox_module, "docker", _answer("windows 4"))
     with pytest.raises(SandboxError, match="Linux containers"):
         check_docker()
-    monkeypatch.setattr(sandbox_module, "_docker", _answer(" 0", 1))
+    monkeypatch.setattr(sandbox_module, "docker", _answer(" 0", 1))
     with pytest.raises(SandboxError, match=r"responde|WSL"):
         check_docker()
-    with pytest.raises(SandboxError, match="no se pudo bajar"):
-        pull_image("x")
+    with pytest.raises(SandboxError, match="no se pudo armar"):
+        ensure_image(Stack.NODE)
     with pytest.raises(SandboxError, match="no se pudo borrar"):
         Sandbox("x", Limits()).close()
 
@@ -235,7 +223,7 @@ def test_missing_docker_is_reported(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert "FALTA Docker" in result.output
 
 
-def test_doctor_tries_a_real_sandbox(docker: None) -> None:
+def test_doctor_tries_a_real_sandbox(image: str) -> None:
     result = CliRunner().invoke(cli.app, ["doctor"])
     assert result.exit_code == 0, result.output
     assert "OK    Sandbox" in result.output

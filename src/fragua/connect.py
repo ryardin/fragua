@@ -23,18 +23,19 @@ _MAX_FILE = 1_000_000
 
 @dataclass(frozen=True)
 class BareRepoFiles:
-    """Archivos del último commit, leídos de la copia sin extraerlos al disco."""
+    """Archivos de un commit, leídos de la copia sin extraerlos al disco."""
 
     source: Path
+    commit: str = "HEAD"
 
     def paths(self) -> frozenset[str]:
-        listing = git(self.source, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+        listing = git(self.source, "ls-tree", "-r", "-z", "--name-only", self.commit)
         return frozenset(path for path in listing.split("\0") if path)
 
     def read(self, path: str) -> str:
-        if int(git(self.source, "cat-file", "-s", f"HEAD:{path}")) > _MAX_FILE:
+        if int(git(self.source, "cat-file", "-s", f"{self.commit}:{path}")) > _MAX_FILE:
             return ""
-        return git(self.source, "show", f"HEAD:{path}")
+        return git(self.source, "show", f"{self.commit}:{path}")
 
 
 @dataclass(frozen=True)
