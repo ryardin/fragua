@@ -248,7 +248,7 @@ def test_issue_to_proposal(
     monkeypatch.setattr(cli, "_SLOW_REPLY", 0)
 
     def wait(on_wait: OnWait) -> None:
-        on_wait(20, "límite de uso")
+        on_wait(0, "límite de uso")
 
     provider = ScriptedProvider([edit("a + b"), says("Sumaba mal")], on_call=wait)
     code, output = attempt(provider)
@@ -256,7 +256,7 @@ def test_issue_to_proposal(
     for expected in (
         "org/tienda#12: La suma resta",
         "Gasto máximo de esta corrida: 5.00 USD",
-        "  claude-opus-5-5: límite de uso. Reintento en 20 s…",
+        "  claude-opus-5-5: límite de uso. Reintento en 0 s…",
         "  claude-opus-5-5 tardó ",
         "  editar app.py",
         "Propuesta lista para revisar",
