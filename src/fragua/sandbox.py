@@ -56,6 +56,12 @@ class Limits:
     output_bytes: int = 1_000_000
 
 
+# Los códigos de la terminal para "no se puede ejecutar" y "no existe".
+_NOT_STARTED: Final = frozenset({126, 127})
+# Lo que dice `python -m algo` si no está; un import que falla dentro de los tests se ve distinto.
+_MISSING_MODULE: Final = re.compile(r"\S*python[\d.]*: No module named \S+")
+
+
 @dataclass(frozen=True)
 class CommandResult:
     exit_code: int | None
@@ -67,6 +73,20 @@ class CommandResult:
     @property
     def timed_out(self) -> bool:
         return self.exit_code is None
+
+    @property
+    def launch_error(self) -> str | None:
+        """Por qué el comando ni siquiera arrancó, o `None` si llegó a correr."""
+        last = self.output.strip().rpartition("\n")[2].strip()
+        missing = self.exit_code == 1 and _MISSING_MODULE.fullmatch(last)
+        return last if missing or self.exit_code in _NOT_STARTED else None
+
+
+def cannot_launch(command: str, reason: str, repo: str) -> str:
+    return (
+        f"el comando de tests `{command}` no puede arrancar en el sandbox: {reason}\n"
+        f"Si está mal, corregilo con `fragua connect {repo}`"
+    )
 
 
 def docker(*args: str, timeout: float = _CONTROL_TIMEOUT) -> subprocess.CompletedProcess[str]:

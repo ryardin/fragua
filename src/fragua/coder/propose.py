@@ -11,7 +11,7 @@ from fragua.coder.verify import Verification, judge
 from fragua.config.models import Stack, ToolName
 from fragua.errors import FraguaError
 from fragua.obs.trace import RunContext
-from fragua.sandbox import Limits
+from fragua.sandbox import Limits, cannot_launch
 from fragua.workspace import open_workspace
 
 
@@ -55,6 +55,9 @@ def propose(
     notify("Preparando el entorno y corriendo los tests actuales…")
     with workspace(project.commit, 4) as sandbox:
         baseline = sandbox.run(task.test_command, project.test_timeout)
+        if reason := baseline.launch_error:
+            # Ninguna propuesta podría pasar la verificación: no tiene sentido gastar en el modelo.
+            raise FraguaError(cannot_launch(task.test_command, reason, run.repo or "owner/repo"))
         toolbox = Toolbox(Workbench(Draft(project.source, project.commit), sandbox), tools)
 
         def verify(tree: str) -> Verification:

@@ -312,6 +312,24 @@ def test_failures_of_each_test_runner(output: str, expected: set[str]) -> None:
     assert failures(output) == expected
 
 
+@pytest.mark.parametrize(
+    ("code", "output", "started"),
+    [
+        (127, "sh: 1: noexiste: not found\n", False),
+        (126, "sh: 1: ./t: Permission denied", False),
+        (1, "/deps/venv/bin/python: No module named uv\n", False),
+        (1, "aviso\n/usr/bin/python3.13: No module named pytest", False),
+        (1, "E   ModuleNotFoundError: No module named 'app'", True),
+        (1, "/usr/bin/python: No module named uv\n1 failed", True),
+        (5, "no tests ran in 0.05s", True),
+        (0, "/usr/bin/python: No module named uv", True),
+        (None, "", True),
+    ],
+)
+def test_commands_that_never_started(code: int | None, output: str, started: bool) -> None:
+    assert (CommandResult(code, output, truncated=False).launch_error is None) == started
+
+
 def ran(code: int | None, *failed: str, truncated: bool = False) -> CommandResult:
     return CommandResult(code, "".join(f"FAILED {name}\n" for name in failed), truncated)
 
