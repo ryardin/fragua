@@ -73,9 +73,11 @@ from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.events import TraceEvent
 from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
 from fragua.proposals import Proposal, printable, render, save
-from fragua.sandbox import Limits, check_docker, ensure_image, open_sandbox
+from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.workspace import open_workspace
+
+_OWN_COMMAND = re.compile(r"(?:^|\s)fragua(?:\.exe)?\s+[a-z]")
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, help="Fragua")
 config_app = typer.Typer(no_args_is_help=True, help="Configuración versionada")
@@ -212,6 +214,12 @@ def _choose(
     command = (command or "").strip()
     if not command:
         raise FraguaError("el comando de tests no puede estar vacío")
+    if _OWN_COMMAND.search(command):
+        # Pasa al pegar varias líneas juntas: la siguiente se toma como respuesta.
+        raise FraguaError(
+            f"`{command}` es un comando de Fragua, no el que corre los tests del repo. "
+            "Conectalo de nuevo y, si lo detectado está bien, apretá Enter"
+        )
     return stack, command
 
 
@@ -301,6 +309,8 @@ def run_repo_tests(
     typer.echo(result.output.rstrip())
     if result.timed_out:
         raise FraguaError(f"los tests superaron el límite de {timeout} minutos")
+    if reason := result.launch_error:
+        raise FraguaError(cannot_launch(command, reason, entry.name))
     if result.exit_code != 0:
         raise FraguaError(f"los tests fallaron (código {result.exit_code})")
     typer.echo("Los tests pasan.")

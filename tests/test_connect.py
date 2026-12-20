@@ -246,6 +246,17 @@ def test_user_confirms_or_corrects_the_command(run: Run, ready: Home) -> None:
     assert load_pinned(ready.config).config.repo("org/tienda").stack is Stack.NODE
 
 
+@pytest.mark.parametrize("given", ["answer", "option"])
+def test_a_fragua_command_is_not_the_test_command(run: Run, ready: Home, given: str) -> None:
+    pasted = "python -m uv run --frozen fragua test org/tienda"
+    code, output = run(answer=f"{pasted}\n") if given == "answer" else run("--test-command", pasted)
+    assert code != 0
+    assert "es un comando de Fragua" in output
+    assert load_pinned(ready.config).config.repos.repos == ()
+    # Un proyecto puede llamarse parecido.
+    assert run("--test-command", "pytest tests/fragua")[0] == 0
+
+
 def test_unknown_stack_has_to_be_given(
     run: Run, ready: Home, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -20,6 +20,7 @@ from fragua.sandbox import SandboxError, open_sandbox
 from fragua.scaffold import create_config
 from fragua.workspace import InstallError, open_egress, open_workspace
 from tests.conftest import commit_all, init_repo
+from tests.helpers import replace_in
 
 PYPROJECT = """\
 [build-system]
@@ -314,6 +315,10 @@ def test_failing_tests_and_missing_copy_are_errors(image: str, connected: Home) 
     commit_all(connected.config)
     failed = CliRunner().invoke(cli.app, ["test", "org/tienda"])
     assert "código 3" in str(failed.exception)
+    replace_in(repos, "exit 3", "noexiste")
+    commit_all(connected.config)
+    absent = CliRunner().invoke(cli.app, ["test", "org/tienda"])
+    assert "`noexiste` no puede arrancar" in str(absent.exception)
     connected.source_of("org/tienda").rename(connected.root / "movido")
     missing = CliRunner().invoke(cli.app, ["test", "org/tienda"])
     assert "fragua connect org/tienda" in str(missing.exception)

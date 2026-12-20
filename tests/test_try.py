@@ -288,6 +288,20 @@ def test_unsolved_issue_is_an_error_with_its_report(
     assert [path.name for path in folder.iterdir()] == ["informe.md"]
 
 
+def test_tests_that_cannot_start_stop_before_calling_the_model(
+    image: str, attempt: Try, connected: Home
+) -> None:
+    replace_in(connected.config / "repos.yaml", "python -m unittest", "python -m uv run x")
+    commit_all(connected.config)
+    provider = ScriptedProvider([])
+    code, output = attempt(provider)
+    assert code == 1
+    assert "`python -m uv run x` no puede arrancar" in output
+    assert "No module named uv" in output
+    assert "fragua connect org/tienda" in output
+    assert provider.requests == []
+
+
 def test_nothing_starts_without_budget_or_with_the_stop_active(
     attempt: Try, connected: Home, requests: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
 ) -> None:
