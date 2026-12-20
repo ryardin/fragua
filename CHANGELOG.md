@@ -1,0 +1,18 @@
+# Novedades
+
+## 0.1.0
+
+Primera versión.
+
+- **Propuestas para un issue** (`fragua try`): un agente lee el código, hace el cambio y lo prueba. Fragua lo verifica en un entorno limpio y entrega el informe y el diff. No escribe en GitHub.
+- **Aislamiento:** el código de los repos corre en contenedores descartables, sin red, credenciales ni acceso a tus archivos.
+- **Repos de Python y Node,** públicos o privados, con detección del comando de tests.
+- **Modelo a elección:** Claude, Gemini, OpenAI, OpenRouter, Groq, Mistral, Ollama y servidores compatibles con OpenAI.
+- **Límites de gasto** por issue, día, repo e instancia, comprobados antes de cada llamada al modelo.
+- **Medición** (`fragua evals measure`): cuántos issues resuelve un modelo y a qué costo.
+
+Limitaciones conocidas:
+
+- El agente puede equivocarse al explicar su cambio: revisá el diff.
+- La explicación puede no salir en el idioma del issue.
+- Algunas dependencias y tests no funcionan en el sandbox: están en el [README](README.md#cómo-se-instalan-las-dependencias).

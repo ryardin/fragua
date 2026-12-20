@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
@@ -90,6 +91,26 @@ app.add_typer(model_app, name="model")
 app.add_typer(mode_app, name="mode")
 app.add_typer(budget_app, name="budget")
 app.add_typer(evals_app, name="evals")
+
+
+def _show_version(wanted: bool) -> None:
+    if wanted:
+        typer.echo(f"fragua {version('fragua')}")
+        raise typer.Exit
+
+
+@app.callback()
+def options(
+    *,
+    show_version: Annotated[
+        bool,
+        typer.Option(
+            "--version", callback=_show_version, is_eager=True, help="Muestra la versión y termina"
+        ),
+    ] = False,
+) -> None:
+    """Fragua"""
+
 
 StateDir = Annotated[
     Path,
