@@ -58,6 +58,17 @@ class _Comment(BaseModel):
     body: str | None
 
 
+def api_headers(token: str | None = None) -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "fragua",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def parse_repo_name(text: str) -> str:
     """Acepta `owner/repo` o la dirección del repo en GitHub."""
     name = re.sub(r"^(https://github\.com/|git@github\.com:)", "", text.strip())
@@ -102,13 +113,7 @@ class HttpGitHub:
         return Issue(number, data.title, body, data.state == "closed")
 
     def _get[T](self, adapter: TypeAdapter[T], name: str, path: str = "") -> T:
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "fragua",
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        headers = api_headers(self.token)
         try:
             response = self.client.get(
                 f"{API}/repos/{name}{path}", headers=headers, follow_redirects=True

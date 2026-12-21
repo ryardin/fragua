@@ -2,11 +2,13 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
+from fragua.app.credentials import save as save_credentials
 from fragua.cli import main as cli
 from fragua.config.loader import load_pinned
 from fragua.config.models import Mode
@@ -26,6 +28,8 @@ from fragua.scaffold import create_config
 from fragua.stacks import Detection, detect, has_tests
 from tests.conftest import commit_all, init_repo
 from tests.helpers import replace_in
+from tests.test_app import FakeApi, ready_api
+from tests.test_app import credentials as app_credentials
 
 TOKEN = "github_pat_de_prueba"
 
@@ -387,3 +391,72 @@ def test_token_is_only_for_github_and_never_in_arguments(tmp_path: Path) -> None
     assert "Basic" in git(tmp_path / "r", *args, clone_url("org/a"), env=env)
     with pytest.raises(FraguaError):
         git(tmp_path / "r", *args, "https://otro.com/org/a", env=env)
+
+
+def app_api(**extra: object) -> FakeApi:
+    api = ready_api(
+        **{
+            "GET /repos/org/tienda/branches/main": httpx.Response(200, json={"protected": False}),
+            "GET /repos/org/tienda/rules/branches/main": httpx.Response(200, json=[]),
+        }
+    )
+    for key, reply in extra.items():
+        method, path = key.split(" ", 1)
+        api.on(method, path, cast(httpx.Response, reply))
+    return api
+
+
+def test_connect_suggests_creating_the_app(run: Run) -> None:
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "creá tu App: fragua app create" in output
+
+
+@pytest.mark.scenario("APP-004-S1")
+def test_connect_explains_how_to_install_the_app(
+    run: Run, ready: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_credentials(ready.secrets, app_credentials())
+    api = FakeApi()
+    monkeypatch.setattr(cli, "_http", api.client)
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "no está instalada en Org/Tienda" in output
+    assert "https://github.com/apps/fragua-prueba/installations/new" in output
+    assert load_pinned(ready.config).config.repo("org/tienda").mode == Mode.PROPOSALS_ONLY
+    assert [request.method for request in api.seen] == ["GET"]
+
+
+@pytest.mark.scenario("MRG-004-S1")
+def test_connect_reports_the_branch_protections(
+    run: Run, ready: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_credentials(ready.secrets, app_credentials())
+    api = app_api()
+    monkeypatch.setattr(cli, "_http", api.client)
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "La App fragua-prueba está instalada en Org/Tienda" in output
+    assert "A la rama main le falta" in output
+    assert api.calls()[-1] == "DELETE /installation/token"
+    assert "ghs_" not in output
+
+
+def test_connect_reports_missing_permissions_and_errors(
+    run: Run, ready: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_credentials(ready.secrets, app_credentials())
+    reduced = {"id": 7, "account": {"login": "org"}, "permissions": {"metadata": "read"}}
+    api = app_api(**{"GET /repos/org/tienda/installation": httpx.Response(200, json=reduced)})
+    monkeypatch.setattr(cli, "_http", api.client)
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "le faltan permisos" in output
+    assert "contenido (escritura)" in output
+
+    api = app_api(**{"GET /repos/org/tienda/rules/branches/main": httpx.Response(500)})
+    monkeypatch.setattr(cli, "_http", api.client)
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "No se pudo revisar la App en Org/Tienda" in output
+    assert api.calls()[-1] == "DELETE /installation/token"

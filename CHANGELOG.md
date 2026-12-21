@@ -2,6 +2,8 @@
 
 ## Próxima versión
 
+- **`fragua app create`:** crea tu propia GitHub App desde el navegador, con permisos mínimos y sin permiso para cambiar la CI. Es la identidad con la que Fragua va a escribir en GitHub. `fragua app show` comprueba su clave.
+- `fragua connect` dice si la App está instalada en el repo y qué protecciones le faltan a su rama principal.
 - **`fragua discard`:** marca una propuesta como descartada, sin borrar nada, y `fragua proposals` la muestra así. Se deshace con `--undo`.
 - La ayuda de los comandos y los errores al escribirlos mal salen en castellano.
 - `fragua budget status` y los avisos de presupuesto nombran los niveles y su estado en castellano.

@@ -18,6 +18,11 @@ class Home:
         return self.root / "state"
 
     @property
+    def secrets(self) -> Path:
+        """Claves que no van en la configuración versionada. Solo las lee el usuario."""
+        return self.root / "secrets"
+
+    @property
     def eval_reports(self) -> Path:
         return self.root / "eval-reports"
 
