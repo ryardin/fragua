@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 import tomllib
@@ -69,6 +70,12 @@ def test_domain_errors_have_no_traceback(tmp_path: Path) -> None:
     assert "Traceback" not in result.stderr
 
 
+def invoke(args: list[str], stdin: str | None = None) -> tuple[int, str]:
+    """Código de salida y texto, sin los códigos de color que la terminal de CI fuerza."""
+    result = CliRunner().invoke(app, args, stdin, prog_name="fragua", env={"COLUMNS": "200"})
+    return result.exit_code, re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+
+
 def _commands(command: object, path: list[str]) -> list[list[str]]:
     found = [path]
     if isinstance(command, TyperGroup):
@@ -99,19 +106,15 @@ ENGLISH = (
 
 @pytest.mark.parametrize("path", _commands(get_command(app), []), ids=" ".join)
 def test_help_is_in_spanish(path: list[str]) -> None:
-    result = CliRunner().invoke(app, [*path, "--help"], prog_name="fragua", env={"COLUMNS": "200"})
-    assert result.exit_code == 0, result.output
-    assert f"Uso: {' '.join(['fragua', *path])} [OPCIONES]" in result.output
-    assert "Muestra esta ayuda y termina" in result.output
-    assert [word for word in ENGLISH if word in result.output] == []
+    code, output = invoke([*path, "--help"])
+    assert code == 0, output
+    assert f"Uso: {' '.join(['fragua', *path])} [OPCIONES]" in output
+    assert "Muestra esta ayuda y termina" in output
+    assert [word for word in ENGLISH if word in output] == []
 
 
 def test_help_shows_types_and_defaults_in_spanish() -> None:
-    output = (
-        CliRunner()
-        .invoke(app, ["try", "--help"], prog_name="fragua", env={"COLUMNS": "200"})
-        .output
-    )
+    output = invoke(["try", "--help"])[1]
     assert "<texto>" in output
     assert "<entero> [x>=1]" in output
     assert "<ruta>" in output
@@ -119,7 +122,7 @@ def test_help_shows_types_and_defaults_in_spanish() -> None:
     assert "[variable: FRAGUA_STATE_DIR]" in output
     assert "[obligatorio]" in output
     assert "Por defecto, ~/.fragua/state" in output
-    top = CliRunner().invoke(app, ["--help"], prog_name="fragua", env={"COLUMNS": "200"}).output
+    top = invoke(["--help"])[1]
     assert "Opciones" in top
     assert "Comandos" in top
     assert "Instala el autocompletado" in top
@@ -149,11 +152,11 @@ def test_help_shows_types_and_defaults_in_spanish() -> None:
     ],
 )
 def test_usage_errors_are_in_spanish(args: list[str], message: str) -> None:
-    result = CliRunner().invoke(app, args, prog_name="fragua", env={"COLUMNS": "200"})
-    assert result.exit_code == 2
-    assert message in result.output
-    assert "Uso: fragua" in result.output
-    assert "Para ver la ayuda: 'fragua" in result.output
+    code, output = invoke(args)
+    assert code == 2
+    assert message in output
+    assert "Uso: fragua" in output
+    assert "Para ver la ayuda: 'fragua" in output
 
 
 @pytest.mark.parametrize(
@@ -164,9 +167,9 @@ def test_usage_errors_are_in_spanish(args: list[str], message: str) -> None:
     ],
 )
 def test_option_errors_are_in_spanish(args: list[str], message: str) -> None:
-    result = CliRunner().invoke(app, args, prog_name="fragua", env={"COLUMNS": "200"})
-    assert result.exit_code == 2
-    assert message in result.output
+    code, output = invoke(args)
+    assert code == 2
+    assert message in output
 
 
 def test_error_translation() -> None:
@@ -191,6 +194,7 @@ def test_error_translation() -> None:
 
 
 def test_cancelled_confirmation_is_in_spanish(options: list[str]) -> None:
-    result = CliRunner().invoke(app, ["mode", "drill", *options], input="n\n")
-    assert result.exit_code == 1
-    assert "Cancelado." in result.output
+    assert invoke(["mode", "drill", *options], "n\n") == (
+        1,
+        "El simulacro detiene de verdad las corridas en curso. ¿Seguir? [y/N]: n\nCancelado.\n",
+    )
