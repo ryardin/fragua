@@ -1,0 +1,272 @@
+"""Registro local del trabajo: quién trabaja cada issue, en qué estado está y qué eventos ya vio.
+
+Vive en SQLite, en la carpeta de estado del usuario. Cada operación es una transacción
+`BEGIN IMMEDIATE`, así dos procesos que comparten el archivo no se pisan.
+
+- **Lease:** un solo dueño por issue, con vencimiento. El dueño lo renueva mientras trabaja.
+- **Fencing token:** cada adquisición recibe un número mayor que todos los anteriores de ese
+  issue. Una corrida con un número viejo ya no puede escribir, aunque crea que sigue siendo dueña.
+- **Versión:** cada cambio de estado indica qué versión leyó; si otro escribió antes, falla.
+"""
+
+import json
+import sqlite3
+from collections.abc import Callable, Generator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Final
+
+from pydantic import JsonValue
+
+from fragua.errors import FraguaError
+from fragua.obs.trace import RunContext
+
+SCHEMA_VERSION: Final = 1
+_SCHEMA: Final = """
+CREATE TABLE IF NOT EXISTS leases (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    token INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    PRIMARY KEY (repo, issue)
+);
+CREATE TABLE IF NOT EXISTS fencing (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    last_token INTEGER NOT NULL,
+    PRIMARY KEY (repo, issue)
+);
+CREATE TABLE IF NOT EXISTS items (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo, issue)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
+"""
+
+
+class LeaseLost(FraguaError):
+    """La corrida ya no es dueña del issue: venció su lease o lo tomó otra."""
+
+
+class StaleFencingToken(LeaseLost):
+    def __init__(self, key: "Key", token: int, newest: int) -> None:
+        self.key, self.token, self.newest = key, token, newest
+        super().__init__(
+            f"{key.repo}#{key.issue}: otra corrida lo tomó (token {newest}; el de esta es {token})"
+        )
+
+
+class VersionConflict(FraguaError):
+    pass
+
+
+@dataclass(frozen=True)
+class Key:
+    repo: str
+    issue: int
+
+    @classmethod
+    def of(cls, repo: str, issue: int) -> "Key":
+        # GitHub no distingue mayúsculas en owner/repo.
+        return cls(repo.lower(), issue)
+
+
+@dataclass(frozen=True)
+class Lease:
+    key: Key
+    owner: str
+    token: int
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class Item:
+    key: Key
+    state: str
+    version: int
+    data: Mapping[str, JsonValue]
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkState:
+    path: Path
+
+    def __post_init__(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._transaction() as db:
+            found = db.execute("PRAGMA user_version").fetchone()[0]
+            if found > SCHEMA_VERSION:
+                raise FraguaError(
+                    f"{self.path} es de una versión más nueva de Fragua. Actualizá Fragua"
+                )
+            # `executescript` cerraría la transacción: cada tabla se crea por separado.
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @contextmanager
+    def _transaction(self) -> Generator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("COMMIT")
+
+    # Leases
+
+    def acquire(self, key: Key, owner: str, ttl: timedelta, now: datetime) -> Lease | None:
+        """Toma el issue si nadie lo tiene, o si el lease anterior venció. Si no, None."""
+        with self._transaction() as db:
+            current = db.execute(
+                "SELECT expires_at FROM leases WHERE repo = ? AND issue = ?",
+                (key.repo, key.issue),
+            ).fetchone()
+            if current is not None and datetime.fromisoformat(current[0]) > now:
+                return None
+            row = db.execute(
+                "SELECT last_token FROM fencing WHERE repo = ? AND issue = ?",
+                (key.repo, key.issue),
+            ).fetchone()
+            token = (row[0] if row else 0) + 1
+            db.execute(
+                "INSERT INTO fencing VALUES (?, ?, ?) ON CONFLICT (repo, issue) "
+                "DO UPDATE SET last_token = excluded.last_token",
+                (key.repo, key.issue, token),
+            )
+            lease = Lease(key, owner, token, now + ttl)
+            db.execute(
+                "INSERT OR REPLACE INTO leases VALUES (?, ?, ?, ?, ?)",
+                (key.repo, key.issue, owner, token, lease.expires_at.isoformat()),
+            )
+            return lease
+
+    def renew(self, lease: Lease, ttl: timedelta, now: datetime) -> Lease:
+        with self._transaction() as db:
+            self._check(db, lease, now)
+            renewed = Lease(lease.key, lease.owner, lease.token, now + ttl)
+            db.execute(
+                "UPDATE leases SET expires_at = ? WHERE repo = ? AND issue = ?",
+                (renewed.expires_at.isoformat(), lease.key.repo, lease.key.issue),
+            )
+            return renewed
+
+    def release(self, lease: Lease) -> None:
+        """Libera el issue. Si ya lo tomó otra corrida, no toca su lease."""
+        with self._transaction() as db:
+            db.execute(
+                "DELETE FROM leases WHERE repo = ? AND issue = ? AND token = ?",
+                (lease.key.repo, lease.key.issue, lease.token),
+            )
+
+    def check(self, lease: Lease, now: datetime) -> None:
+        """Falla si la corrida ya no puede escribir sobre el issue."""
+        with self._transaction() as db:
+            self._check(db, lease, now)
+
+    def _check(self, db: sqlite3.Connection, lease: Lease, now: datetime) -> None:
+        key = lease.key
+        newest = db.execute(
+            "SELECT last_token FROM fencing WHERE repo = ? AND issue = ?", (key.repo, key.issue)
+        ).fetchone()
+        if newest is not None and newest[0] > lease.token:
+            raise StaleFencingToken(key, lease.token, newest[0])
+        current = db.execute(
+            "SELECT token, expires_at FROM leases WHERE repo = ? AND issue = ?",
+            (key.repo, key.issue),
+        ).fetchone()
+        if current is None or current[0] != lease.token:
+            raise LeaseLost(f"{key.repo}#{key.issue}: la corrida ya no tiene el lease")
+        if datetime.fromisoformat(current[1]) <= now:
+            raise LeaseLost(f"{key.repo}#{key.issue}: el lease venció sin renovarse")
+
+    # Estado de cada issue
+
+    def item(self, key: Key) -> Item | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT state, version, data, updated_at FROM items WHERE repo = ? AND issue = ?",
+                (key.repo, key.issue),
+            ).fetchone()
+        if row is None:
+            return None
+        return Item(key, row[0], row[1], json.loads(row[2]), datetime.fromisoformat(row[3]))
+
+    def save(
+        self,
+        lease: Lease,
+        state: str,
+        data: Mapping[str, JsonValue],
+        expected_version: int,
+        now: datetime,
+    ) -> Item:
+        """Guarda el estado si la versión es la que se leyó (0: el issue no tenía estado)."""
+        key = lease.key
+        encoded = json.dumps(data, sort_keys=True)
+        with self._transaction() as db:
+            self._check(db, lease, now)
+            if expected_version == 0:
+                changed = db.execute(
+                    "INSERT OR IGNORE INTO items VALUES (?, ?, ?, 1, ?, ?)",
+                    (key.repo, key.issue, state, encoded, now.isoformat()),
+                ).rowcount
+            else:
+                changed = db.execute(
+                    "UPDATE items SET state = ?, version = version + 1, data = ?, updated_at = ? "
+                    "WHERE repo = ? AND issue = ? AND version = ?",
+                    (state, encoded, now.isoformat(), key.repo, key.issue, expected_version),
+                ).rowcount
+            if changed != 1:
+                raise VersionConflict(
+                    f"{key.repo}#{key.issue}: el estado cambió desde que se leyó "
+                    f"(versión {expected_version})"
+                )
+        return Item(key, state, expected_version + 1, data, now)
+
+    # Eventos de GitHub
+
+    def first_time(self, event_id: str, now: datetime) -> bool:
+        """Registra el evento y dice si es la primera vez que se ve."""
+        with self._transaction() as db:
+            return (
+                db.execute(
+                    "INSERT OR IGNORE INTO events VALUES (?, ?)", (event_id, now.isoformat())
+                ).rowcount
+                == 1
+            )
+
+    def seen(self, event_id: str) -> bool:
+        with self._transaction() as db:
+            return (
+                db.execute("SELECT 1 FROM events WHERE id = ?", (event_id,)).fetchone() is not None
+            )
+
+
+def fenced[T](
+    state: WorkState, lease: Lease, run: RunContext, now: datetime, action: Callable[[], T]
+) -> T:
+    """Ejecuta una escritura externa solo si la corrida sigue siendo dueña del issue."""
+    try:
+        state.check(lease, now)
+    except StaleFencingToken as exc:
+        run.emit("stale_fencing_token", {"token": exc.token, "newest": exc.newest})
+        raise
+    except LeaseLost as exc:
+        run.emit("lease_lost", {"reason": str(exc)})
+        raise
+    return action()
