@@ -43,6 +43,13 @@ class Installation(BaseModel):
         }
 
 
+class _AppData(BaseModel):
+    id: int
+    slug: str
+    html_url: str
+    owner: _Account
+
+
 class InstallationToken(BaseModel):
     token: SecretStr
     expires_at: datetime
@@ -70,9 +77,18 @@ class GitHubApp:
                 "`fragua app create --replace`"
             ) from exc
 
-    def check(self) -> None:
-        """Comprueba que GitHub acepta la clave de la App."""
-        self._request("GET", "/app", self.app_jwt(), {HTTPStatus.OK})
+    def current(self) -> AppCredentials:
+        """Comprueba que GitHub acepta la clave y trae el nombre y la dirección actuales.
+
+        El usuario puede renombrar la App en GitHub, y con el nombre cambia su dirección.
+        """
+        response = self._request("GET", "/app", self.app_jwt(), {HTTPStatus.OK})
+        found = _parse(_AppData, response)
+        if found.id != self.credentials.id:
+            raise GitHubError("GitHub devolvió los datos de otra App")
+        return self.credentials.model_copy(
+            update={"slug": found.slug, "html_url": found.html_url, "owner": found.owner.login}
+        )
 
     def installation(self, repo: str) -> Installation | None:
         """La instalación de la App en el repo, o None si no está instalada ahí."""

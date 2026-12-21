@@ -335,16 +335,53 @@ def test_show_checks_the_key(home: Home, monkeypatch: pytest.MonkeyPatch) -> Non
 
     save(home.secrets, credentials())
     api = FakeApi()
-    api.on("GET", "/app", httpx.Response(200, json={}))
+    api.on("GET", "/app", httpx.Response(200, json=conversion()))
     monkeypatch.setattr(cli, "_http", api.client)
     result = CliRunner().invoke(cli.app, ["app", "show"])
     assert result.exit_code == 0, result.output
     assert "GitHub acepta su clave" in result.output
+    assert "renombró" not in result.output
+    assert api.seen[-1].headers["authorization"].startswith("Bearer eyJ")
 
     api.on("GET", "/app", httpx.Response(401))
     result = CliRunner().invoke(cli.app, ["app", "show"])
     assert result.exit_code != 0
     assert "--replace" in f"{result.output}{result.exception}"
+
+
+def test_show_follows_a_rename_made_in_github(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:
+    save(home.secrets, credentials())
+    renamed = {
+        **conversion(),
+        "slug": "fragua-de-ana",
+        "html_url": "https://github.com/apps/fragua-de-ana",
+    }
+    api = FakeApi()
+    api.on("GET", "/app", httpx.Response(200, json=renamed))
+    monkeypatch.setattr(cli, "_http", api.client)
+    result = CliRunner().invoke(cli.app, ["app", "show"])
+    assert result.exit_code == 0, result.output
+    assert "antes era fragua-prueba" in result.output
+    assert "https://github.com/apps/fragua-de-ana/installations/new" in result.output
+    updated = load(home.secrets)
+    assert updated is not None
+    assert updated.slug == "fragua-de-ana"
+    assert updated.pem == credentials().pem
+    assert_only_user_can_read(home.secrets)
+
+    result = CliRunner().invoke(cli.app, ["app", "show"])
+    assert "renombró" not in result.output
+
+
+def test_show_rejects_data_of_another_app(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:
+    save(home.secrets, credentials())
+    api = FakeApi()
+    api.on("GET", "/app", httpx.Response(200, json={**conversion(), "id": 99}))
+    monkeypatch.setattr(cli, "_http", api.client)
+    result = CliRunner().invoke(cli.app, ["app", "show"])
+    assert result.exit_code != 0
+    assert "otra App" in f"{result.output}{result.exception}"
+    assert load(home.secrets) == credentials()
 
 
 # Tokens
