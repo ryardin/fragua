@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from fragua.budget.entries import BudgetEntry
@@ -17,6 +18,16 @@ class Level(StrEnum):
     REPO = "repo"
     INSTANCE = "instance"
     GLOBAL = "global"
+
+
+LEVEL_NAMES: Final = {
+    Level.ISSUE: "issue",
+    Level.DAY: "día",
+    Level.REPO: "repo",
+    Level.INSTANCE: "instancia",
+    Level.GLOBAL: "global",
+}
+"""Cómo se muestra cada nivel. En la configuración se llaman como en `Level`."""
 
 
 class Action(StrEnum):

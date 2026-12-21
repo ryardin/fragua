@@ -21,7 +21,8 @@ import typer
 
 from fragua.budget.entries import JsonlBudgetLedger
 from fragua.budget.guard import BudgetGuard, WarningLog
-from fragua.budget.policy import Scope, evaluate
+from fragua.budget.policy import LEVEL_NAMES, Action, Scope, evaluate
+from fragua.cli import spanish
 from fragua.clock import utc_now
 from fragua.coder.agent import Coder, NewTests, Status, Task
 from fragua.coder.propose import Project, propose
@@ -58,6 +59,7 @@ from fragua.evals.measure import to_markdown as measurement_markdown
 from fragua.evals.report import load_report, run_evals, save_report, to_markdown
 from fragua.github import (
     TOKEN_VARIABLE,
+    GitHubError,
     HttpGitHub,
     clone_url,
     git_credentials,
@@ -81,12 +83,15 @@ from fragua.proposals import (
     printable,
     render,
     save,
+    saved_proposal,
     saved_proposals,
 )
 from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.workspace import open_workspace
+
+spanish.apply()
 
 _OWN_COMMAND = re.compile(r"(?:^|\s)fragua(?:\.exe)?\s+[a-z]")
 # Respuestas de quien cree que le preguntan si confirma.
@@ -129,7 +134,8 @@ StateDir = Annotated[
     typer.Option(
         envvar="FRAGUA_STATE_DIR",
         default_factory=lambda: default_home().state,
-        help="Estado que comparten las instancias",
+        show_default=False,
+        help="Estado que comparten las instancias. Por defecto, ~/.fragua/state",
     ),
 ]
 ConfigRepo = Annotated[
@@ -137,7 +143,8 @@ ConfigRepo = Annotated[
     typer.Option(
         envvar="FRAGUA_CONFIG_REPO",
         default_factory=lambda: default_home().config,
-        help="Carpeta de tu configuración",
+        show_default=False,
+        help="Carpeta de tu configuración. Por defecto, ~/.fragua/config",
     ),
 ]
 ConfigRef = Annotated[
@@ -150,10 +157,15 @@ Remote = Annotated[
     str | None,
     typer.Option(envvar="FRAGUA_CONFIG_REMOTE", help="Remoto del que leer el flag (ej. origin)"),
 ]
+InstanceId = Annotated[
+    str, typer.Option(envvar="FRAGUA_INSTANCE_ID", help="Nombre de esta instancia de Fragua")
+]
 Reports = Annotated[
     Path,
     typer.Option(
-        default_factory=lambda: default_home().eval_reports, help="Carpeta de los reportes"
+        default_factory=lambda: default_home().eval_reports,
+        show_default=False,
+        help="Carpeta de los reportes. Por defecto, ~/.fragua/eval-reports",
     ),
 ]
 
@@ -186,7 +198,12 @@ def _switch(state: State, repo: Path, branch: str, remote: str | None) -> KillSw
 @app.command("init")
 def init(
     target: Annotated[
-        Path, typer.Argument(default_factory=lambda: default_home().config, help="Carpeta nueva")
+        Path,
+        typer.Argument(
+            default_factory=lambda: default_home().config,
+            show_default=False,
+            help="Carpeta nueva. Por defecto, ~/.fragua/config",
+        ),
     ],
 ) -> None:
     """Crea tu configuración: repos, límites de gasto, modelos y modos."""
@@ -316,7 +333,7 @@ def run_repo_tests(
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
     config_repo: ConfigRepo,
     config_ref: ConfigRef = None,
-    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    instance_id: InstanceId = "central",
     state_dir: StateDir,
 ) -> None:
     """Corre los tests de un repo conectado, aislados de tu máquina."""
@@ -443,7 +460,7 @@ def try_issue(
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
     config_repo: ConfigRepo,
     config_ref: ConfigRef = None,
-    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    instance_id: InstanceId = "central",
     state_dir: StateDir,
     live_branch: LiveBranch = "main",
     remote: Remote = None,
@@ -567,7 +584,9 @@ def list_proposals(
         for saved in items:
             record = saved.record
             state = _RESULTS[record.status]
-            if record.status is Status.SOLVED and saved.diff is not None:
+            if saved.discarded:
+                state += ", descartada"
+            elif record.status is Status.SOLVED and saved.diff is not None:
                 state += f", {_applied_state(current[0], saved.diff)}"
             typer.echo(
                 f"  #{record.issue}  {record.created:%Y-%m-%d}  {state}  "
@@ -576,8 +595,61 @@ def list_proposals(
             typer.echo(f"      {saved.folder}")
     typer.echo(
         "\naplicada: el código ya tiene el cambio. pendiente: se puede aplicar con `git apply`. "
-        "desactualizada: el código cambió; conviene volver a correr `fragua try`."
+        "desactualizada: el código cambió; conviene volver a correr `fragua try`. "
+        "descartada: la marcaste con `fragua discard`."
     )
+
+
+@app.command("discard")
+def discard_proposal(
+    *,
+    proposal: Annotated[
+        str, typer.Argument(help="owner/repo#12, o la carpeta que muestra `fragua proposals`")
+    ],
+    undo: Annotated[bool, typer.Option("--undo", help="Quita la marca de descartada")] = False,
+) -> None:
+    """Marca una propuesta como descartada. No borra nada."""
+    saved = _chosen_proposal(default_home().proposals, proposal, discarded=undo)
+    name = f"{saved.record.repo}#{saved.record.issue}"
+    if undo:
+        saved.keep()
+        typer.echo(f"La propuesta de {name} ya no está descartada.")
+        return
+    saved.discard(utc_now())
+    typer.echo(f"Propuesta de {name} descartada. No se borró nada.")
+    typer.echo(f'Para deshacerlo: fragua discard --undo "{saved.folder}"')
+
+
+def _chosen_proposal(root: Path, text: str, *, discarded: bool) -> Saved:
+    """La propuesta de esa carpeta, o la única de ese issue que está (o no) descartada."""
+    if (found := saved_proposal(root, Path(text))) is not None:
+        return found
+    try:
+        repo, number = parse_issue(text)
+    except GitHubError:
+        raise FraguaError(
+            f"`{text}` no es un issue ni la carpeta de una propuesta guardada. "
+            "Se espera owner/repo#12, o una carpeta de las que muestra `fragua proposals`"
+        ) from None
+    candidates = [
+        saved
+        for saved in saved_proposals(root, repo)
+        if saved.record.issue == number and saved.discarded == discarded
+    ]
+    if not candidates:
+        which = "descartadas" if discarded else "sin descartar"
+        raise FraguaError(f"no hay propuestas {which} de {repo}#{number}")
+    if len(candidates) > 1:
+        folders = "\n".join(
+            f"  {saved.record.created:%Y-%m-%d %H:%M}  {_RESULTS[saved.record.status]}  "
+            f"{saved.folder}"
+            for saved in candidates
+        )
+        raise FraguaError(
+            f"hay {len(candidates)} propuestas de {repo}#{number}. "
+            f"Indicá cuál con su carpeta:\n{folders}"
+        )
+    return candidates[0]
 
 
 def _current_code(
@@ -720,6 +792,13 @@ def mode_drill(
         raise typer.Exit(1)
 
 
+_ACTIONS: Final = {
+    Action.ALLOW: "dentro del límite",
+    Action.WARN: "cerca del límite",
+    Action.PAUSE: "límite alcanzado",
+}
+
+
 @budget_app.command("status")
 def budget_status(
     *,
@@ -727,7 +806,7 @@ def budget_status(
     config_repo: ConfigRepo,
     config_ref: ConfigRef = None,
     issue: Annotated[int | None, typer.Option(help="Solo este issue")] = None,
-    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    instance_id: InstanceId = "central",
     state_dir: StateDir,
 ) -> None:
     """Gasto, límite y remanente de cada nivel."""
@@ -748,8 +827,8 @@ def budget_status(
                 continue
             shown.add((s.level, s.key))
             typer.echo(
-                f"{s.level:<9} {s.key:<32} {s.spent:>12.4f} {s.limit:>12.4f} "
-                f"{s.remaining:>12.4f}  {s.action}"
+                f"{LEVEL_NAMES[s.level]:<9} {s.key:<32} {s.spent:>12.4f} {s.limit:>12.4f} "
+                f"{s.remaining:>12.4f}  {_ACTIONS[s.action]}"
             )
 
 
@@ -813,7 +892,7 @@ def evals_measure(
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
     config_repo: ConfigRepo,
     config_ref: ConfigRef = None,
-    instance_id: Annotated[str, typer.Option(envvar="FRAGUA_INSTANCE_ID")] = "central",
+    instance_id: InstanceId = "central",
     state_dir: StateDir,
     live_branch: LiveBranch = "main",
     remote: Remote = None,

@@ -6,8 +6,11 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from typer.core import TyperGroup
+from typer.main import get_command
 from typer.testing import CliRunner
 
+from fragua.cli import spanish
 from fragua.cli.main import app
 from fragua.obs.trace import JsonlTraceSink
 from tests.fakes import FakeClock
@@ -64,3 +67,130 @@ def test_domain_errors_have_no_traceback(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "repos.yaml:1" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def _commands(command: object, path: list[str]) -> list[list[str]]:
+    found = [path]
+    if isinstance(command, TyperGroup):
+        for name, sub in command.commands.items():
+            found += _commands(sub, [*path, name])
+    return found
+
+
+ENGLISH = (
+    "Usage",
+    "OPTIONS",
+    "Options",
+    "Arguments",
+    "Commands",
+    "Show this",
+    "completion for",
+    "default:",
+    "env var",
+    "required",
+    "dynamic",
+    "<str>",
+    "<int",
+    "<float",
+    "<path>",
+    "<bool>",
+)
+
+
+@pytest.mark.parametrize("path", _commands(get_command(app), []), ids=" ".join)
+def test_help_is_in_spanish(path: list[str]) -> None:
+    result = CliRunner().invoke(app, [*path, "--help"], prog_name="fragua", env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    assert f"Uso: {' '.join(['fragua', *path])} [OPCIONES]" in result.output
+    assert "Muestra esta ayuda y termina" in result.output
+    assert [word for word in ENGLISH if word in result.output] == []
+
+
+def test_help_shows_types_and_defaults_in_spanish() -> None:
+    output = (
+        CliRunner()
+        .invoke(app, ["try", "--help"], prog_name="fragua", env={"COLUMNS": "200"})
+        .output
+    )
+    assert "<texto>" in output
+    assert "<entero> [x>=1]" in output
+    assert "<ruta>" in output
+    assert "[por defecto: 15]" in output
+    assert "[variable: FRAGUA_STATE_DIR]" in output
+    assert "[obligatorio]" in output
+    assert "Por defecto, ~/.fragua/state" in output
+    top = CliRunner().invoke(app, ["--help"], prog_name="fragua", env={"COLUMNS": "200"}).output
+    assert "Opciones" in top
+    assert "Comandos" in top
+    assert "Instala el autocompletado" in top
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["try"], "Falta el argumento issue."),
+        (["budget", "status"], "Falta la opción --repo."),
+        (["tryy"], "No existe el comando tryy. ¿Quisiste decir 'try'?"),
+        (["try", "--nada"], "No existe la opción --nada."),
+        (["try", "a", "b"], "Sobra lo siguiente: b"),
+        (
+            ["try", "a", "--timeout", "x"],
+            "Valor inválido para '--timeout': tiene que ser un número",
+        ),
+        (["try", "a", "--timeout", "0"], "Valor inválido para '--timeout': tiene que ser 1 o más"),
+        (
+            ["model", "use", "a", "--input-price", "x"],
+            "Valor inválido para '--input-price': tiene que ser un número",
+        ),
+        (
+            ["evals", "measure", "--example", "x"],
+            "Valor inválido para '--example': 'x' no es una de estas opciones: 'github', 'local'.",
+        ),
+    ],
+)
+def test_usage_errors_are_in_spanish(args: list[str], message: str) -> None:
+    result = CliRunner().invoke(app, args, prog_name="fragua", env={"COLUMNS": "200"})
+    assert result.exit_code == 2
+    assert message in result.output
+    assert "Uso: fragua" in result.output
+    assert "Para ver la ayuda: 'fragua" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["try", "a", "--timeout"], "La opción --timeout necesita un valor."),
+        (["connect", "a", "--yes=1"], "La opción --yes no lleva valor."),
+    ],
+)
+def test_option_errors_are_in_spanish(args: list[str], message: str) -> None:
+    result = CliRunner().invoke(app, args, prog_name="fragua", env={"COLUMNS": "200"})
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_error_translation() -> None:
+    assert spanish.error("Missing command.") == "Falta el comando."
+    assert spanish.error("No such option: --x (Possible options: --a, --b)") == (
+        "No existe la opción --x. (Opciones posibles: --a, --b)"
+    )
+    assert spanish.error("Invalid value: Input should be less than 3") == (
+        "Valor inválido: tiene que ser menos que 3"
+    )
+    assert spanish.error("Invalid value for 'n': Input should be less than or equal to 3") == (
+        "Valor inválido para 'n': tiene que ser 3 o menos"
+    )
+    assert spanish.error("Invalid value for 'n': Input should be greater than 0") == (
+        "Valor inválido para 'n': tiene que ser más que 0"
+    )
+    # Lo que no conoce queda como está.
+    assert spanish.error("Something new") == "Something new"
+    assert spanish.usage("Usage: fragua [OPTIONS] COMMAND [ARGS]...") == (
+        "Uso: fragua [OPCIONES] COMANDO [ARGUMENTOS]..."
+    )
+
+
+def test_cancelled_confirmation_is_in_spanish(options: list[str]) -> None:
+    result = CliRunner().invoke(app, ["mode", "drill", *options], input="n\n")
+    assert result.exit_code == 1
+    assert "Cancelado." in result.output

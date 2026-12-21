@@ -9,7 +9,15 @@ from typing import Protocol
 from zoneinfo import ZoneInfo
 
 from fragua.budget.entries import BudgetEntry, BudgetLedger
-from fragua.budget.policy import Action, BudgetDecision, LevelStatus, Scope, evaluate, model_cost
+from fragua.budget.policy import (
+    LEVEL_NAMES,
+    Action,
+    BudgetDecision,
+    LevelStatus,
+    Scope,
+    evaluate,
+    model_cost,
+)
 from fragua.config.loader import FraguaConfig
 from fragua.config.models import ModelEntry
 from fragua.errors import FraguaError
@@ -23,7 +31,9 @@ NEEDS_DECISION = "needs-human-decision"
 class BudgetExceeded(FraguaError):
     def __init__(self, decision: BudgetDecision) -> None:
         self.blocking = decision.at(Action.PAUSE)
-        detail = ", ".join(f"{s.level} ({s.spent}/{s.limit} USD)" for s in self.blocking)
+        detail = ", ".join(
+            f"{LEVEL_NAMES[s.level]} ({s.spent}/{s.limit} USD)" for s in self.blocking
+        )
         super().__init__(f"presupuesto agotado: {detail}")
 
 
@@ -183,9 +193,8 @@ class BudgetGuard:
         zone = ZoneInfo(self.config.policies.budget.timezone)
         date = run.clock().astimezone(zone).date().isoformat()
         if self.warnings.first_time({"date": date, "level": status.level, "key": status.key}):
-            message = (
-                f"Presupuesto {status.level} de {status.key}: {status.spent} de {status.limit} USD"
-            )
+            name = LEVEL_NAMES[status.level]
+            message = f"Presupuesto {name} de {status.key}: {status.spent} de {status.limit} USD"
             run.emit("budget_warning", {"level": status.level.value, "key": status.key})
             self.notifier.notify(message)
 

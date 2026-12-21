@@ -99,7 +99,7 @@ def test_measurement_and_issue_have_their_own_limits(
     budget.authorize_model_call(run, "m", 0, 26_000)
     # Los límites de la configuración siguen vigentes (20 USD por día).
     budget.limit = budget.case_limit = Decimal(1000)
-    with pytest.raises(FraguaError, match="presupuesto agotado: day"):
+    with pytest.raises(FraguaError, match="presupuesto agotado: día"):
         budget.authorize_model_call(run, "m", 0, 1_000_000)
 
 
