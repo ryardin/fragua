@@ -20,7 +20,11 @@ fragua model check           # comprueba el acceso al modelo de IA, sin gastar
 fragua try owner/repo#12     # propone un cambio para ese issue (usa el modelo: tiene costo)
 ```
 
-`connect` baja una copia del repo, detecta cómo se corren sus tests y te pide que lo confirmes. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
+Si después la terminal no reconoce `fragua`, ejecutá `uv tool update-shell` y abrí otra terminal.
+
+Para probarlo sin un repo propio, usá la tienda de ejemplo: `fragua connect ryardin/fragua-tienda` y `fragua try ryardin/fragua-tienda#7`.
+
+`connect` baja una copia del repo y detecta cómo se corren sus tests. Te muestra el comando: apretá Enter para usarlo o escribí otro. Por ahora reconoce proyectos de Python y de Node. No ejecuta código del repo ni modifica nada en GitHub.
 
 Los límites de gasto que trae la configuración son de ejemplo: revisalos antes de usarlos.
 
@@ -79,6 +83,20 @@ Fragua trabaja con la IA que elijas, usando tu propia cuenta. De fábrica viene 
 | `mistral` | `MISTRAL_API_KEY` |
 | `ollama`, en tu máquina | Sin clave ni costo |
 
+Para cargar la clave solo en la terminal en que vas a usar Fragua, sin que quede guardada en disco ni en el historial:
+
+```powershell
+# PowerShell (Windows)
+$env:ANTHROPIC_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Clave' -AsSecureString)).Password
+```
+
+```sh
+# Linux o Mac
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+```
+
+Pegá la clave cuando te la pida: no se ve mientras la escribís. Con otro proveedor, cambiá el nombre de la variable.
+
 Para cambiar de modelo, indicá su precio por millón de tokens, que figura en la página del proveedor:
 
 ```sh
@@ -126,9 +144,9 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | :--- | :--- |
 | `~/.fragua/config/` | Tu configuración: repos conectados, límites de gasto y modelos. Es un repo git, y cada cambio se usa una vez commiteado |
 | `~/.fragua/repos/owner__repo/` | La copia del código que usa Fragua |
-| `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe y diff |
+| `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe, diff y sus datos |
 | `~/.fragua/measurements/` | Las mediciones de `fragua evals measure` |
-| `~/.fragua/example-dataset/` | Los issues de ejemplo con los que mide |
+| `~/.fragua/example-dataset-github/` | Los issues de ejemplo con los que mide (`example-dataset/` con `--example local`) |
 | `~/.fragua/state/` | Historial, costos y kill switch |
 
 En Windows, `~` es `C:\Users\<usuario>`. Para usar otra ubicación, definí la variable `FRAGUA_HOME`.

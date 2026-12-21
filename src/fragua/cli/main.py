@@ -89,6 +89,8 @@ from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.workspace import open_workspace
 
 _OWN_COMMAND = re.compile(r"(?:^|\s)fragua(?:\.exe)?\s+[a-z]")
+# Respuestas de quien cree que le preguntan si confirma.
+_CONFIRMATIONS: Final = frozenset({"y", "yes", "s", "si", "sí", "n", "no", "ok", "dale"})
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False, help="Fragua")
 config_app = typer.Typer(no_args_is_help=True, help="Configuración versionada")
@@ -237,7 +239,7 @@ def _choose(
         typer.echo(f"Stack: {stack}. Tests: `{detected.test_command}` ({detected.reason}).")
         command = detected.test_command
         if not yes:
-            command = typer.prompt("Comando para correr los tests", default=command)
+            command = typer.prompt("Enter para usarlo, o escribí otro comando", default=command)
     elif command is None:
         reason = detected.reason if detected else "no se detectó cómo se prueba"
         if yes:
@@ -247,6 +249,11 @@ def _choose(
     command = (command or "").strip()
     if not command:
         raise FraguaError("el comando de tests no puede estar vacío")
+    if command.lower() in _CONFIRMATIONS:
+        raise FraguaError(
+            f"`{command}` no es un comando de tests. Conectalo de nuevo y, si lo detectado "
+            "está bien, apretá Enter; si no, escribí el comando, por ejemplo `make test`"
+        )
     if _OWN_COMMAND.search(command):
         # Pasa al pegar varias líneas juntas: la siguiente se toma como respuesta.
         raise FraguaError(

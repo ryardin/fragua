@@ -36,7 +36,7 @@ def test_status_and_drill(options: list[str]) -> None:
 
     assert runner.invoke(app, ["mode", "drill", *options], input="n\n").exit_code != 0
     summary = ["summary", *options, "--config-ref", "v1.4.0"]
-    assert "Simulacro" in runner.invoke(app, summary).output
+    assert "Hacelo con `fragua mode drill`" in runner.invoke(app, summary).output
     assert "exitoso" in runner.invoke(app, ["mode", "drill", "--yes", *options]).output
     assert "Simulacro" not in runner.invoke(app, summary).output
 
