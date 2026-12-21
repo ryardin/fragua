@@ -1,5 +1,12 @@
 # Novedades
 
+## Sin publicar
+
+- **Repos sin tests:** `fragua connect` propone comprobar que el código compile, el agente no agrega tests si el issue no los pide y el informe avisa que la verificación fue limitada.
+- **Tests que prueban el arreglo:** si el agente agrega o cambia tests, Fragua los corre sobre el código original y avisa si pasan igual.
+- La explicación del agente sale en el idioma del issue.
+- Menos avisos falsos de texto sospechoso en el código, como `print(secrets.token_hex())`.
+
 ## 0.1.0
 
 Primera versión.

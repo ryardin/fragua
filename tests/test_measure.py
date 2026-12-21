@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from fragua.budget.guard import BudgetGuard, WarningLog
 from fragua.cli import main as cli
-from fragua.coder.agent import Status
+from fragua.coder.agent import NewTests, Status
 from fragua.config.loader import FraguaConfig
 from fragua.config.models import CoderPolicy, Endpoint
 from fragua.errors import FraguaError
@@ -242,6 +242,17 @@ def test_report_separates_wrong_proposals_from_missing_ones() -> None:
     assert f"entre {low:.0%} y {high:.0%}" in text
     none = to_markdown(SUBJECT, [result("o/a/01", resolved=False)])
     assert "por issue resuelto" not in none
+    assert "Tests nuevos" not in none
+    checked = to_markdown(
+        SUBJECT,
+        [
+            result("o/a/01", new_tests=NewTests.CATCH),
+            result("o/a/02", new_tests=NewTests.CATCH),
+            result("o/a/03", new_tests=NewTests.MISS),
+            result("o/a/04", new_tests=NewTests.NONE),
+        ],
+    )
+    assert "en 2 fallan sin el resto del cambio, en 1 pasan igual y en 1 no hay" in checked
     assert "Resultado" not in to_markdown(SUBJECT, [])
 
 
@@ -316,6 +327,9 @@ def test_measurement_from_start_to_finish(image: str, run_measure: Measure, home
         *("resuelto", "resuelto", "interrumpido", "sin-cambios"),
     ]
     assert [json.loads(line)["calls"] for line in lines] == [2, 2, 1, 1]
+    assert [json.loads(line)["new_tests"] for line in lines] == [
+        *("sin-tests-nuevos", "sin-tests-nuevos", None, None),
+    ]
     assert [json.loads(line)["cost_usd"] for line in lines[:2]] == ["0.012", "0.012"]
     assert len(list((folder / "cambios").iterdir())) == 2
     assert git(home.example_dataset, "status", "--porcelain") == ""

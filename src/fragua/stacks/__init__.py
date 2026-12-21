@@ -3,7 +3,7 @@
 Para sumar uno: un módulo con su `PROFILE`, agregado a `_ALL`, y su imagen en `images/<nombre>/`.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Annotated, Final
 
 from pydantic import AfterValidator
@@ -26,6 +26,8 @@ __all__ = [
     "StackName",
     "detect",
     "failures",
+    "has_tests",
+    "is_test",
     "missing_tool",
     "profile",
 ]
@@ -78,6 +80,18 @@ def failures(output: str) -> frozenset[str]:
         for each in _ALL
         for pattern in each.failures
         for item in pattern.findall(output)
+    )
+
+
+def is_test(path: str) -> bool:
+    """Si el archivo es un test o lo acompaña, para algún perfil."""
+    return any(each.tests.search(path) for each in _ALL)
+
+
+def has_tests(paths: Iterable[str]) -> bool:
+    """Si hay al menos un test escrito en el lenguaje de algún perfil."""
+    return any(
+        each.tests.search(path) and each.code.search(path) for path in paths for each in _ALL
     )
 
 

@@ -43,6 +43,10 @@ class Profile:
     """Cómo instalar sus dependencias; recibe también el comando de tests."""
     registries: tuple[str, ...]
     """`host:puerto` de los repositorios de paquetes: los únicos destinos con red."""
+    code: re.Pattern[str]
+    """Archivos de código del lenguaje."""
+    tests: re.Pattern[str]
+    """Archivos que son tests o los acompañan, como los de una carpeta de tests."""
     failures: tuple[re.Pattern[str], ...] = ()
     """Una falla por coincidencia, en la salida de sus herramientas de tests."""
     missing_tool: re.Pattern[str] | None = None

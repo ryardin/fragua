@@ -104,3 +104,18 @@ def test_installers_reach_the_proxy_with_the_variables_of_their_profile() -> Non
     for_python = egress.environment(stacks.profile("python"))
     assert for_python["UV_OFFLINE"] == "0"
     assert not any(name.lower().startswith("yarn") for name in for_python)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("tests/test_a.py", True),
+        ("tests/datos.json", True),
+        ("src/suma.test.ts", True),
+        ("web/__tests__/a.js", True),
+        ("src/app.py", False),
+        ("src/app.ts", False),
+    ],
+)
+def test_test_files_of_any_profile(path: str, expected: bool) -> None:
+    assert stacks.is_test(path) is expected

@@ -15,6 +15,7 @@ from fragua.llm.router import ModelRouter
 from fragua.llm.untrusted import Untrusted
 from fragua.obs.trace import RunContext
 from fragua.sandbox import CommandResult
+from fragua.stacks import has_tests
 
 SYSTEM: Final = """\
 Sos un programador que resuelve un pedido en un repositorio existente. Trabajás solo: nadie puede \
@@ -27,13 +28,16 @@ Cómo trabajar:
 - No borres, saltees ni debilites tests para que pasen. Si uno contradice el pedido, cambialo y \
 explicalo al final.
 - Corré los tests relacionados antes de terminar.
+- Si el proyecto no tiene tests, no agregues tests ni herramientas para tests, salvo que el pedido \
+lo pida: comprobá tu cambio con comandos propios.
 - Evitá dependencias nuevas. Si una es imprescindible, agregala donde el proyecto las declara: se \
 instala recién en la verificación final, no en la copia donde corrés comandos.
 
 Cuando termines, respondé sin usar herramientas, con un resumen breve para quien va a revisar: qué \
-causaba el problema, qué cambiaste y qué no pudiste comprobar. Ahí Fragua corre la verificación. \
-Si el pedido no se puede resolver o le falta información imprescindible, no cambies nada y explicá \
-por qué."""
+causaba el problema, qué cambiaste y qué no pudiste comprobar. Escribilo en el idioma del pedido. \
+Contá solo lo que comprobaste con una herramienta; Fragua corre la verificación y comprueba por su \
+cuenta si tus tests fallan sin tu cambio. Si el pedido no se puede resolver o le falta información \
+imprescindible, no cambies nada y explicá por qué."""
 
 
 _LISTED_FILES: Final = 300
@@ -48,6 +52,15 @@ class Status(StrEnum):
     NO_CHANGES = "sin-cambios"
     EXHAUSTED = "intentos-agotados"
     INTERRUPTED = "interrumpido"
+
+
+class NewTests(StrEnum):
+    """Qué pasa con los tests que agregó o cambió el Coder si se corren sin el resto del cambio."""
+
+    CATCH = "fallan-sin-el-cambio"
+    MISS = "pasan-sin-el-cambio"
+    NONE = "sin-tests-nuevos"
+    UNKNOWN = "sin-comprobar"
 
 
 @dataclass(frozen=True)
@@ -77,6 +90,8 @@ class Outcome:
     attempts: tuple[Attempt, ...]
     error: FraguaError | None = None
     """Qué la interrumpió, si no terminó."""
+    new_tests: NewTests | None = None
+    """`None` si la propuesta no se aceptó."""
 
 
 def _overview(paths: Sequence[str]) -> tuple[str, Untrusted]:
@@ -99,7 +114,11 @@ def _request(task: Task, baseline: CommandResult, paths: Sequence[str]) -> UserM
     parts: list[str | Untrusted] = [
         "Resolvé este pedido:",
         Untrusted(f"{task.title}\n\n{task.body}".strip(), task.origin),
-        f"Los tests se corren con `{task.test_command}`.",
+        (
+            f"Los tests se corren con `{task.test_command}`."
+            if has_tests(paths)
+            else f"El repo no tiene tests. La verificación corre `{task.test_command}`."
+        ),
         *_overview(paths),
     ]
     if baseline.exit_code != 0:

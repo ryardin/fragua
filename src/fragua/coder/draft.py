@@ -112,6 +112,15 @@ class Draft:
         # `--remove` exige un árbol de trabajo; una entrada con modo 0 hace lo mismo sin él.
         self._update("-z", "--index-info", stdin=f"0 {'0' * 40}\t{path}\0".encode())
 
+    def overlay(self, paths: tuple[str, ...]) -> str:
+        """Versión original con solo esos archivos tomados de la propuesta."""
+        entries = "".join(
+            f"{entry.mode} {entry.sha}\t{path}\0"
+            for path in paths
+            if (entry := self._entry(path)) is not None
+        )
+        return self._write(self.base, "-z", "--index-info", stdin=entries.encode())
+
     def diff(self) -> str:
         """Cambio completo, en formato de `git apply`."""
         # Todo explícito: ni la configuración del usuario ni los atributos del repo lo alteran.
@@ -179,11 +188,14 @@ class Draft:
         self._update("--add", "--cacheinfo", f"{mode},{sha},{path}")
 
     def _update(self, *arguments: str, stdin: bytes = b"") -> None:
+        self.tree = self._write(self.tree, *arguments, stdin=stdin)
+
+    def _write(self, start: str, *arguments: str, stdin: bytes = b"") -> str:
         with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
             env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
-            git(self.source, "read-tree", self.tree, env=env)
+            git(self.source, "read-tree", start, env=env)
             try:
                 git_bytes(self.source, "update-index", *arguments, env=env, stdin=stdin)
             except GitError as exc:
                 raise DraftError(f"no se pudo guardar el cambio: {exc}") from exc
-            self.tree = git(self.source, "write-tree", env=env).strip()
+            return git(self.source, "write-tree", env=env).strip()

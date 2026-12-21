@@ -11,6 +11,8 @@ from fragua.errors import FraguaError
 from fragua.stacks.base import Detection, InstallPlan, Profile, RepoFiles
 
 NAME: Final = "python"
+COMPILE_ONLY: Final = "python -m compileall -q ."
+"""Para un repo sin tests: al menos comprueba que el código compile."""
 _MANIFESTS: Final = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
 _RUNNERS: Final = (("uv.lock", "uv run "), ("poetry.lock", "poetry run "))
 _TEST_GROUPS: Final = ("dev", "develop", "test", "tests", "testing")
@@ -42,7 +44,9 @@ def _detect(files: RepoFiles, paths: frozenset[str]) -> Detection:
         return Detection(NAME, f"{prefix}python -m pytest", f"pytest en {evidence}")
     if any(re.fullmatch(r"(tests?/)?(.*/)?test_\w+\.py", path) for path in paths):
         return Detection(NAME, f"{prefix}python -m unittest", "archivos test_*.py")
-    return Detection(NAME, None, "no se encontraron tests")
+    return Detection(
+        NAME, COMPILE_ONLY, "no se encontraron tests: solo comprueba que el código compile"
+    )
 
 
 def _table(value: object) -> Mapping[str, object]:
@@ -183,9 +187,12 @@ PROFILE: Final = Profile(
     detect=_detect,
     install=_install,
     registries=("pypi.org:443", "files.pythonhosted.org:443"),
+    code=re.compile(r"\.py$"),
+    tests=re.compile(r"(^|/)tests?/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$"),
     failures=(
         re.compile(r"^(?:FAILED|ERROR) (?!\()(.+?)(?: - .*)?$", re.MULTILINE),  # pytest
         re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE),  # unittest
+        re.compile(r"^\*\*\* Error compiling '(.+?)'", re.MULTILINE),  # compileall
     ),
     # Lo que dice `python -m algo` si no está; un import que falla en los tests se ve distinto.
     missing_tool=re.compile(r"\S*python[\d.]*: No module named \S+"),

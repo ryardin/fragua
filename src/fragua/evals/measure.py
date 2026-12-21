@@ -21,7 +21,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from fragua import stacks
 from fragua.budget.entries import BudgetEntry
 from fragua.budget.guard import BudgetGuard
-from fragua.coder.agent import Coder, Outcome, Status, StepLimit, Task
+from fragua.coder.agent import Coder, NewTests, Outcome, Status, StepLimit, Task
 from fragua.coder.propose import Project, propose
 from fragua.config.loader import FraguaConfig
 from fragua.config.models import RepoEntry
@@ -69,6 +69,8 @@ class CaseResult(BaseModel):
     output_tokens: int
     cost_usd: Decimal
     seconds: float
+    new_tests: NewTests | None = None
+    """Si los tests que agregó fallan sin el resto del cambio; `None` si no se aceptó."""
 
     @property
     def misleading(self) -> bool:
@@ -273,6 +275,7 @@ class CoderRunner:
             output_tokens=sum(e.output_tokens for e in entries),
             cost_usd=self.budget.case_spent,
             seconds=seconds,
+            new_tests=outcome.new_tests,
         )
         return result, outcome.diff
 
@@ -386,6 +389,15 @@ def to_markdown(subject: Subject, results: Sequence[CaseResult]) -> str:
     ]
     if resolved:
         lines.append(f"- Costo por issue resuelto: {cost / resolved:.4f} USD")
+    checked = [result.new_tests for result in results if result.new_tests]
+    if checked:
+        catch, miss, none = (
+            checked.count(kind) for kind in (NewTests.CATCH, NewTests.MISS, NewTests.NONE)
+        )
+        lines.append(
+            f"- Tests nuevos de las propuestas presentadas: en {catch} fallan sin el resto del "
+            f"cambio, en {miss} pasan igual y en {none} no hay tests nuevos."
+        )
     lines += [
         "",
         "## Detalle",

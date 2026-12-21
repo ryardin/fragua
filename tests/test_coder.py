@@ -5,16 +5,24 @@ from pathlib import Path
 import pytest
 
 from fragua.budget.guard import BudgetGuard, WarningLog
-from fragua.coder.agent import Coder, Outcome, Status, Task
+from fragua.coder.agent import Coder, NewTests, Outcome, Status, Task
 from fragua.coder.draft import Draft, DraftError
-from fragua.coder.propose import Project, propose
+from fragua.coder.propose import Project, _without_fix, propose  # pyright: ignore[reportPrivateUsage]
 from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.config.models import CoderPolicy, ToolName
 from fragua.errors import FraguaError
 from fragua.gitio import git
-from fragua.llm.messages import Reply, ToolCall, ToolResult, ToolResults, Usage, UserMessage
+from fragua.llm.messages import (
+    ModelError,
+    Reply,
+    ToolCall,
+    ToolResult,
+    ToolResults,
+    Usage,
+    UserMessage,
+)
 from fragua.llm.router import ModelRouter
 from fragua.llm.untrusted import Untrusted
 from fragua.obs.trace import RunContext
@@ -185,6 +193,15 @@ def test_too_large_file_is_rejected(draft: Draft) -> None:
         draft.create("grande.txt", "x" * 1_000_001)
 
 
+def test_overlay_takes_only_some_files_from_the_proposal(draft: Draft, source: Path) -> None:
+    draft.replace("app.py", "a - b", "a + b")
+    draft.create("tests/test_app.py", "nuevo\n")
+    tree = draft.overlay(("tests/test_app.py",))
+    assert git(source, "show", f"{tree}:tests/test_app.py") == "nuevo\n"
+    assert git(source, "show", f"{tree}:app.py") == FILES["app.py"]
+    assert draft.overlay(()) == draft.base
+
+
 def test_search_and_listing(draft: Draft) -> None:
     draft.create("src/nuevo.py", "valor = suma(1, 2)\n")
     assert draft.paths("**/*.md") == ("docs/guía larga.md",)
@@ -305,6 +322,7 @@ def test_long_outputs_are_cut(draft: Draft, run: RunContext) -> None:
         ("  ● calc › suma", {"calc › suma"}),
         ("\x1b[31m FAIL \x1b[39m a.test.ts > suma", {"a.test.ts > suma"}),
         ("  1) calc suma", {"calc suma"}),
+        ("*** Error compiling './pkg/a.py'...\n  File", {"./pkg/a.py"}),
         ("3 passed", set[str]()),
     ],
 )
@@ -493,6 +511,21 @@ def test_large_repo_is_summarized_by_folder(tmp_path: Path, scene: Scene) -> Non
     assert "El repo tiene 301 archivos. En la raíz hay:" in first.parts
 
 
+def test_agent_knows_whether_the_repo_has_tests(tmp_path: Path, scene: Scene) -> None:
+    def request(draft: Draft) -> tuple[object, ...]:
+        scene.draft = draft
+        provider = ScriptedProvider([says("nada")])
+        scene.solve(provider)
+        first = provider.requests[0].messages[0]
+        assert isinstance(first, UserMessage)
+        return first.parts
+
+    assert "El repo no tiene tests. La verificación corre `pytest`." in request(scene.draft)
+    (tmp_path / "con_tests").mkdir()
+    tested = Draft(make_bare(tmp_path / "con_tests", {"a.py": "", "tests/test_a.py": ""}), "HEAD")
+    assert "Los tests se corren con `pytest`." in request(tested)
+
+
 def test_step_limit_keeps_the_work_done(scene: Scene) -> None:
     look = says("", call("listar", patron="**"))
     provider = ScriptedProvider([edit("a - b", "a + b"), look, look])
@@ -557,6 +590,82 @@ def test_proposal_from_start_to_finish(scene: Scene, image: str, tmp_path: Path)
     assert "OK" in seen.results[0].output.text
     assert "a + b" in seen.results[0].output.text
     assert len(notes) == 4
+
+
+CHECK = (
+    "import unittest\nfrom app import suma\n\n\nclass T(unittest.TestCase):\n"
+    "    def test_a(self):\n        self.assertEqual({}, {})\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("files", "command", "new_test", "expected"),
+    [
+        # Un test que pide el resultado correcto falla con el código original.
+        (
+            {"test_viejo.py": CHECK.format("suma(3, 0)", 3)},
+            "python -m unittest",
+            "suma(2, 1)",
+            NewTests.CATCH,
+        ),
+        # Uno que ya se cumplía antes no prueba el arreglo.
+        (
+            {"test_viejo.py": CHECK.format("suma(3, 0)", 3)},
+            "python -m unittest",
+            "suma(5, 0)",
+            NewTests.MISS,
+        ),
+        ({}, "python -m compileall -q .", None, NewTests.NONE),
+    ],
+)
+def test_new_tests_are_run_without_the_fix(
+    scene: Scene,
+    sink: MemoryTraceSink,
+    image: str,
+    tmp_path: Path,
+    files: dict[str, str],
+    command: str,
+    new_test: str | None,
+    expected: NewTests,
+) -> None:
+    folder = tmp_path / "tienda"
+    folder.mkdir()
+    bare = make_bare(folder, {"app.py": FILES["app.py"], **files})
+    replies: list[Reply | ModelError] = [edit("a - b", "a + b")]
+    if new_test:
+        test = CHECK.format(new_test, 3 if "2, 1" in new_test else 5)
+        replies.append(says("", call("crear", ruta="test_nuevo.py", contenido=test)))
+    replies.append(says("listo"))
+    provider = ScriptedProvider(replies)
+    outcome = propose(
+        scene.run,
+        Coder(scene.router(provider), CoderPolicy(), lambda: None),
+        Project("python", bare, "HEAD", "tienda"),
+        replace(TASK, test_command=command),
+        ALL,
+        lambda _: None,
+    )
+    assert outcome.status is Status.SOLVED, outcome
+    assert outcome.new_tests is expected
+    (checked,) = [e for e in sink.events if e.event == "new_tests_checked"]
+    assert checked.data["result"] == expected.value
+    without = [e for e in sink.events if e.event == "repo_without_tests"]
+    assert bool(without) is (not files)
+
+
+@pytest.mark.parametrize(
+    ("without", "expected"),
+    [
+        (ran(1, "test_nuevo"), NewTests.CATCH),
+        (ran(0), NewTests.MISS),
+        (ran(None), NewTests.UNKNOWN),
+        (CommandResult(127, "sh: 1: pytest: not found", False), NewTests.UNKNOWN),
+    ],
+)
+def test_result_of_running_new_tests_without_the_fix(
+    without: CommandResult, expected: NewTests
+) -> None:
+    assert _without_fix(ran(0), without) is expected
 
 
 def test_role_without_tools_cannot_start(scene: Scene, source: Path) -> None:

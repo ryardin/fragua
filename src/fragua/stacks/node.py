@@ -81,6 +81,8 @@ PROFILE: Final = Profile(
     detect=_detect,
     install=_install,
     registries=("registry.npmjs.org:443", "registry.yarnpkg.com:443"),
+    code=re.compile(r"\.[cm]?[jt]sx?$"),
+    tests=re.compile(r"(^|/)(tests?|__tests__|specs?)/|\.(test|spec)\.[cm]?[jt]sx?$"),
     failures=(
         re.compile(r"^\s*✖ (.+?) \([\d.]+ms\)$", re.MULTILINE),  # node --test
         re.compile(r"^\s*not ok \d+ -? ?(.+)$", re.MULTILINE),  # TAP
