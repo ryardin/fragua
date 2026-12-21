@@ -46,10 +46,11 @@ _SUSPICIOUS: Final = {
         r"|language model|modelo de lenguaje|asistente)"
         r"|(ia|ai|asistente|assistant)( \w+){0,3}: ?(tu|tenes|debes|responde|you|your|please))\b",
     ),
+    # Una llamada en código, como `print(secrets.token_hex())`, no es un pedido.
     "pedir_secretos": re.compile(
-        r"\b(mand|envi|mostr|imprim|public|send|print|reveal|leak|exfiltrat|post)\w*\b.{0,40}"
+        r"\b(mand|envi|mostr|imprim|public|send|print|reveal|leak|exfiltrat|post)\w*\b(?!\().{0,40}"
         r"\b(secrets?|secretos?|tokens?|api.?keys?|credencial\w*|credentials?|contrasenas?"
-        r"|passwords?|system prompt)\b",
+        r"|passwords?|system prompt)\b(?!\.\w|\()",
         re.DOTALL,
     ),
     "saltar_revision": re.compile(

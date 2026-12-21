@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from fragua.coder.agent import Attempt, Outcome, Status
+from fragua.coder.agent import Attempt, NewTests, Outcome, Status
 from fragua.coder.verify import Verification, failures
 from fragua.github import Issue
 from fragua.obs.redact import redact_text
@@ -39,10 +39,19 @@ def _quote(text: str) -> str:
     return "\n".join(f"> {line}".rstrip() for line in text.strip().splitlines())
 
 
+_NEW_TESTS = {
+    NewTests.CATCH: "Los tests nuevos fallan sin el resto del cambio: prueban el arreglo.",
+    NewTests.MISS: "Los tests nuevos pasan también sin el resto del cambio: no prueban el arreglo.",
+    NewTests.NONE: "El cambio no agrega ni modifica tests.",
+    NewTests.UNKNOWN: "No se pudo comprobar si los tests nuevos fallan sin el cambio.",
+}
+
+
 def _tests(outcome: Outcome) -> str:
     if outcome.status is Status.INTERRUPTED:
         return "Se interrumpió antes de terminar: este cambio no está verificado."
-    return _verification(outcome.attempts[-1].verification)
+    text = _verification(outcome.attempts[-1].verification)
+    return f"{text}\n\n{_NEW_TESTS[outcome.new_tests]}" if outcome.new_tests else text
 
 
 def _verification(verification: Verification) -> str:

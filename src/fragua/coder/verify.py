@@ -16,6 +16,7 @@ _FAILURES: Final = (
     re.compile(r"^\s+● (.+)$", re.MULTILINE),  # jest
     re.compile(r"^\s*FAIL\s+(.+)$", re.MULTILINE),  # vitest
     re.compile(r"^\s+\d+\) (.+)$", re.MULTILINE),  # mocha
+    re.compile(r"^\*\*\* Error compiling '(.+?)'", re.MULTILINE),  # python -m compileall
 )
 _COLOR: Final = re.compile(r"\x1b\[[0-9;]*m")
 

@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from fragua.cli import main as cli
-from fragua.coder.agent import Attempt, Outcome, Status
+from fragua.coder.agent import Attempt, NewTests, Outcome, Status
 from fragua.coder.verify import Verification
 from fragua.config.models import Stack
 from fragua.connect import register, update_source
@@ -21,7 +21,8 @@ from fragua.llm.messages import OnWait, Reply, ToolCall, Usage
 from fragua.proposals import Proposal, render, save
 from fragua.scaffold import create_config
 from tests.conftest import commit_all
-from tests.helpers import replace_in
+from tests.fakes import FakeClock, MemoryTraceSink
+from tests.helpers import make_run, replace_in
 from tests.test_llm import ScriptedProvider
 from tests.test_workspace import make_bare
 
@@ -130,6 +131,33 @@ def test_report_of_a_solution() -> None:
     ):
         assert expected in text
     assert "Intentos" not in text
+
+
+def test_report_says_whether_new_tests_prove_the_fix() -> None:
+    item = proposal(Status.SOLVED, PASSED)
+    caught = render(replace(item, outcome=replace(item.outcome, new_tests=NewTests.CATCH)))
+    assert "Pasan, en un entorno limpio.\n\nLos tests nuevos fallan sin el resto" in caught
+    missed = render(replace(item, outcome=replace(item.outcome, new_tests=NewTests.MISS)))
+    assert "no prueban el arreglo" in missed
+    assert "tests nuevos" not in render(item)
+
+
+def test_weak_checks_become_notices(clock: FakeClock) -> None:
+    progress = cli._Progress(MemoryTraceSink())  # pyright: ignore[reportPrivateUsage]
+    run = make_run(progress, clock)
+    for result in (NewTests.CATCH, NewTests.NONE):
+        run.emit("new_tests_checked", {"result": result.value, "files": 1})
+    assert progress.notices == []
+    run.emit("repo_without_tests", {"command": "python -m compileall -q ."})
+    for result in (NewTests.MISS, NewTests.UNKNOWN):
+        run.emit("new_tests_checked", {"result": result.value, "files": 1})
+    assert progress.notices == [
+        "El repo no tiene tests: la verificación solo corrió `python -m compileall -q .`. "
+        "Revisá el cambio con más cuidado",
+        "Los tests que agregó o cambió el Coder pasan también sin el resto del cambio: "
+        "no prueban el arreglo",
+        "No se pudo comprobar si los tests nuevos fallan sin el cambio",
+    ]
 
 
 def test_report_does_not_hide_tests_that_still_fail() -> None:

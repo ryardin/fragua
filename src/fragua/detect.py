@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, cast
 
@@ -30,6 +30,20 @@ _NODE_RUNNERS: Final = (
     ("package-lock.json", "npm test"),
 )
 VERIFY: Final = "scripts/verify.sh"
+COMPILE_ONLY: Final = "python -m compileall -q ."
+"""Para un repo de Python sin tests: al menos comprueba que el código compile."""
+
+# Archivos de tests de Python y Node: los de una carpeta de tests y los que se nombran como tales.
+TEST_PATH: Final = re.compile(
+    r"(^|/)(tests?|__tests__|specs?)/"
+    r"|(^|/)(test_[^/]*|[^/]*_test)\.py$"
+    r"|\.(test|spec)\.[cm]?[jt]sx?$"
+)
+_CODE: Final = re.compile(r"\.(py|[cm]?[jt]sx?)$")
+
+
+def has_tests(paths: Iterable[str]) -> bool:
+    return any(TEST_PATH.search(path) and _CODE.search(path) for path in paths)
 
 
 def _node(files: RepoFiles, paths: frozenset[str]) -> Detection:
@@ -67,7 +81,9 @@ def _python(files: RepoFiles, paths: frozenset[str]) -> Detection:
         return Detection(Stack.PYTHON, f"{prefix}python -m pytest", f"pytest en {evidence}")
     if any(re.fullmatch(r"(tests?/)?(.*/)?test_\w+\.py", path) for path in paths):
         return Detection(Stack.PYTHON, f"{prefix}python -m unittest", "archivos test_*.py")
-    return Detection(Stack.PYTHON, None, "no se encontraron tests")
+    return Detection(
+        Stack.PYTHON, COMPILE_ONLY, "no se encontraron tests: solo comprueba que el código compile"
+    )
 
 
 def detect(files: RepoFiles) -> tuple[Detection, ...]:

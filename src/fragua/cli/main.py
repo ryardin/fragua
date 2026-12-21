@@ -22,7 +22,7 @@ from fragua.budget.entries import JsonlBudgetLedger
 from fragua.budget.guard import BudgetGuard, WarningLog
 from fragua.budget.policy import Scope, evaluate
 from fragua.clock import utc_now
-from fragua.coder.agent import Coder, Status, Task
+from fragua.coder.agent import Coder, NewTests, Status, Task
 from fragua.coder.propose import Project, propose
 from fragua.config.edit import require_config, use_model
 from fragua.config.loader import (
@@ -380,6 +380,18 @@ class _Progress:
                     "Un texto que leyó el Coder parece contener órdenes dirigidas a la IA "
                     f"({printable(str(event.data['origin']))}). Revisá el cambio con más cuidado"
                 )
+            case "repo_without_tests":
+                self._notice(
+                    "El repo no tiene tests: la verificación solo corrió "
+                    f"`{printable(str(event.data['command']))}`. Revisá el cambio con más cuidado"
+                )
+            case "new_tests_checked" if event.data["result"] == NewTests.MISS:
+                self._notice(
+                    "Los tests que agregó o cambió el Coder pasan también sin el resto del cambio: "
+                    "no prueban el arreglo"
+                )
+            case "new_tests_checked" if event.data["result"] == NewTests.UNKNOWN:
+                self._notice("No se pudo comprobar si los tests nuevos fallan sin el cambio")
             case "permission_denied":
                 self._notice("El Coder pidió una herramienta que no tiene permitida")
             case "egress_blocked":

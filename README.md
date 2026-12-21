@@ -32,10 +32,11 @@ Para actualizar, instalá la versión nueva con `--force`. Las novedades están 
 2. Corre los tests antes de tocar nada, para saber cuáles ya fallaban.
 3. El agente lee el código, hace el cambio y lo prueba en el contenedor.
 4. Fragua verifica el resultado en otro contenedor limpio. Si falla, el agente corrige hasta 2 veces.
+5. Si el agente agregó o cambió tests, Fragua los corre sobre el código original: si pasan igual, avisa que no prueban el arreglo.
 
 Al final muestra el cambio, el resultado de los tests, los intentos y el costo, y guarda el informe y el diff. Para probarlo en tu carpeta de trabajo, usá el `git apply` que te indica.
 
-Revisá siempre el cambio: que los tests pasen no garantiza que resuelva el issue. Si el repo es público, cualquiera puede escribir en sus issues; el informe avisa cuando un texto parece dar órdenes a la IA, pero puede no detectarlo.
+Revisá siempre el cambio: que los tests pasen no garantiza que resuelva el issue. Si el repo no tiene tests, `fragua connect` propone comprobar solo que el código de Python compile, y el informe avisa que la verificación fue limitada; podés indicar otro comando con `--test-command`. Si el repo es público, cualquiera puede escribir en sus issues; el informe avisa cuando un texto parece dar órdenes a la IA, pero puede no detectarlo.
 
 El agente no puede modificar los workflows de GitHub ni la carpeta `.fragua/` del repo. La cantidad de correcciones y de pasos se ajusta en `global_policies.yaml`, en `coder`.
 

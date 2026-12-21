@@ -11,7 +11,7 @@ from fragua.cli import main as cli
 from fragua.config.loader import load_pinned
 from fragua.config.models import Mode, Stack
 from fragua.connect import RepoSource, prepare, register
-from fragua.detect import Detection, detect
+from fragua.detect import Detection, detect, has_tests
 from fragua.errors import FraguaError
 from fragua.github import (
     GitHubError,
@@ -184,7 +184,7 @@ EMPTY_NODE = json.dumps({"scripts": {"test": 'echo "Error: no test specified" &&
             (Stack.PYTHON, "python -m pytest"),
         ),
         ({"setup.py": "", "tests/test_a.py": ""}, (Stack.PYTHON, "python -m unittest")),
-        ({"setup.py": ""}, (Stack.PYTHON, None)),
+        ({"setup.py": ""}, (Stack.PYTHON, "python -m compileall -q .")),
         ({"package.json": NODE}, (Stack.NODE, "npm test")),
         ({"package.json": NODE, "pnpm-lock.yaml": ""}, (Stack.NODE, "pnpm test")),
         ({"package.json": NODE, "yarn.lock": ""}, (Stack.NODE, "yarn test")),
@@ -201,6 +201,25 @@ def test_detection(files: dict[str, str], expected: tuple[Stack, str | None]) ->
     (found,) = detect(MemoryFiles(files))
     assert (found.stack, found.test_command) == expected
     assert found.reason
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (["tests/test_a.py"], True),
+        (["test/a.py"], True),
+        (["src/pkg/test_algo.py"], True),
+        (["calc_test.py"], True),
+        (["web/__tests__/a.js"], True),
+        (["src/suma.test.ts"], True),
+        (["src/suma.spec.mjs"], True),
+        (["src/main.py", "README.md", "docs/test.md"], False),
+        (["tests/datos.json"], False),
+        (["src/testing.py", "src/contest.py", "latest/a.py"], False),
+    ],
+)
+def test_repo_with_or_without_tests(paths: list[str], expected: bool) -> None:
+    assert has_tests(paths) is expected
 
 
 def test_detection_of_none_or_both_stacks() -> None:
