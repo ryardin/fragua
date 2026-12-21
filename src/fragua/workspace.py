@@ -11,9 +11,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Final, Protocol, cast
 
-from fragua.config.models import Stack
+from fragua import stacks
 from fragua.connect import BareRepoFiles
-from fragua.dependencies import REGISTRIES, plan_install
 from fragua.egress_proxy import PORT, READY
 from fragua.sandbox import (
     HARDENING,
@@ -47,13 +46,11 @@ class Egress:
     proxy: str
     address: str
 
-    def environment(self) -> dict[str, str]:
+    def environment(self, profile: stacks.Profile) -> dict[str, str]:
         url = f"http://{self.address}:{PORT}"
-        names = ("HTTP_PROXY", "HTTPS_PROXY", "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY")
-        return {name: url for base in names for name in (base, base.lower())} | {
-            "NODE_USE_ENV_PROXY": "1",
-            "UV_OFFLINE": "0",
-        }
+        names = ("HTTP_PROXY", "HTTPS_PROXY", *profile.proxy_variables)
+        variables = {name: url for base in names for name in (base, base.lower())}
+        return variables | dict(profile.proxy_environment)
 
     def blocked(self) -> tuple[str, ...]:
         found: list[str] = []
@@ -74,7 +71,7 @@ def _checked(*args: str) -> str:
 def open_egress(allowed: tuple[str, ...], lifetime: int) -> Generator[Egress]:
     # Restos de cierres abruptos. Las redes en uso, o de corridas que recién empiezan, no se tocan.
     docker("network", "prune", "--force", "--filter", f"label={LABEL}", "--filter", "until=2h")
-    image = ensure_image(Stack.PYTHON)
+    image = ensure_image(stacks.RUNTIME)
     name = f"fragua-{uuid.uuid4().hex[:12]}"
     proxy = f"{name}-proxy"
     script = resources.files("fragua").joinpath("egress_proxy.py").read_text(encoding="utf-8")
@@ -89,7 +86,7 @@ def open_egress(allowed: tuple[str, ...], lifetime: int) -> Generator[Egress]:
             *("--name", proxy, "--label", LABEL, "--user", "1000:1000"),
             *("--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64"),
             *("--log-driver", "json-file", "--log-opt", "max-size=1m"),
-            *("--entrypoint", "/usr/local/bin/python", image, "-c", script),
+            *("--entrypoint", stacks.TOOLS_INTERPRETER, image, "-c", script),
             *(str(lifetime), *allowed),
         )
         _checked("network", "connect", name, proxy)
@@ -123,7 +120,7 @@ def _run_all(
 
 @contextmanager
 def open_workspace(
-    stack: Stack,
+    stack: str,
     source: Path,
     commit: str,
     test_command: str,
@@ -133,20 +130,21 @@ def open_workspace(
 ) -> Generator[Sandbox]:
     """El código del repo entra recién cuando el sandbox ya no tiene red."""
     limits = limits or Limits()
-    plan = plan_install(stack, BareRepoFiles(source, commit), test_command)
+    profile = stacks.profile(stack)
+    files = BareRepoFiles(source, commit)
+    plan = profile.install(files, files.paths(), test_command)
     with (
-        open_egress(REGISTRIES[stack], limits.lifetime_seconds) as egress,
+        open_egress(profile.registries, limits.lifetime_seconds) as egress,
         open_sandbox(ensure_image(stack), limits, network=egress.network, folder=folder) as sandbox,
     ):
         try:
             if plan.manifests:
                 sandbox.load(source, commit, plan.manifests)
-            _run_all(sandbox, plan.online, egress.environment(), egress)
+            _run_all(sandbox, plan.online, egress.environment(profile), egress)
         finally:
             for destination in egress.blocked():
                 on_blocked(destination)
         sandbox.disconnect(egress.network)
         sandbox.load(source, commit)
-        # Sin `.git`, las herramientas que calculan la versión necesitan una.
-        _run_all(sandbox, plan.offline, {"SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"}, None)
+        _run_all(sandbox, plan.offline, dict(profile.offline_environment), None)
         yield sandbox

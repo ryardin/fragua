@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from fragua import stacks
 from fragua.evals.agents import IssueTask, Solver
 from fragua.evals.datasets import GoldenCase
 from fragua.gitio import GitError, git, remove_tree
@@ -45,8 +46,8 @@ class HostCommandRunner:
     def run(self, command: Sequence[str], cwd: Path) -> CommandResult:
         # Sin el entorno del operador: ahí puede haber tokens.
         env = {key: value for key, value in os.environ.items() if key.upper() in _ENV_ALLOWLIST}
-        # `{python}` es el intérprete de Fragua: no todo sistema tiene un `python` en el PATH.
-        argv = [sys.executable if part == "{python}" else part for part in command]
+        # El intérprete de Fragua: no todo sistema tiene uno en el PATH.
+        argv = [sys.executable if part == stacks.PLACEHOLDER else part for part in command]
         try:
             result = subprocess.run(
                 argv,

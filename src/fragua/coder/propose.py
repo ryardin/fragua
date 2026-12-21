@@ -8,7 +8,7 @@ from fragua.coder.agent import Coder, Outcome, Task
 from fragua.coder.draft import Draft
 from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
-from fragua.config.models import Stack, ToolName
+from fragua.config.models import ToolName
 from fragua.errors import FraguaError
 from fragua.obs.trace import RunContext
 from fragua.sandbox import Limits, cannot_launch
@@ -17,7 +17,7 @@ from fragua.workspace import open_workspace
 
 @dataclass(frozen=True)
 class Project:
-    stack: Stack
+    stack: str
     source: Path
     """Copia del repo que guarda Fragua."""
     commit: str

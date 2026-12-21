@@ -8,12 +8,12 @@ from typing import cast
 
 from fragua.config.edit import edit_config
 from fragua.config.loader import REPOS, DirectoryTree, load_tree
-from fragua.config.models import RepoEntry, Stack
-from fragua.detect import Detection, detect
+from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
 from fragua.github import GitHubReader, RepoInfo
 from fragua.gitio import GitError, git, remove_tree
 from fragua.home import Home
+from fragua.stacks import Detection, detect
 
 _CLONE_TIMEOUT = 1800
 _MAX_FILE = 1_000_000
@@ -107,11 +107,11 @@ def discard(home: Home, candidate: Candidate) -> None:
         remove_tree(candidate.path.parent)
 
 
-def register(home: Home, info: RepoInfo, stack: Stack, test_command: str) -> RepoEntry:
+def register(home: Home, info: RepoInfo, stack: str, test_command: str) -> RepoEntry:
     """Agrega o actualiza el repo en `repos.yaml` y guarda la versión, sin tocar lo demás."""
     values: dict[str, object] = {
         "name": info.full_name,
-        "stack": stack.value,
+        "stack": stack,
         "base_branch": info.default_branch,
         "test_command": test_command,
     }

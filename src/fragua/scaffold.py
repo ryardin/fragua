@@ -7,6 +7,7 @@ from typing import Annotated, Final
 import yaml
 from pydantic import Field, TypeAdapter
 
+from fragua import stacks
 from fragua.config.loader import DirectoryTree, load_tree
 from fragua.config.models import StrictModel
 from fragua.errors import FraguaError
@@ -97,8 +98,8 @@ def create_example_dataset(target: Path) -> None:
             "body": case.body,
             "source": ".",
             "base_commit": base,
-            "verify": ["{python}", "scripts/verify.py"],
-            "acceptance": ["{python}", "acceptance_test.py"],
+            "verify": [stacks.PLACEHOLDER, "scripts/verify.py"],
+            "acceptance": [stacks.PLACEHOLDER, "acceptance_test.py"],
         }
         _write(folder / "case.yaml", yaml.safe_dump(spec, allow_unicode=True, sort_keys=False))
         _write(folder / "reference.diff", diff)

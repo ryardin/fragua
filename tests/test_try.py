@@ -11,7 +11,6 @@ from typer.testing import CliRunner
 from fragua.cli import main as cli
 from fragua.coder.agent import Attempt, Outcome, Status
 from fragua.coder.verify import Verification
-from fragua.config.models import Stack
 from fragua.connect import register, update_source
 from fragua.errors import FraguaError
 from fragua.github import GitHubError, HttpGitHub, Issue, RepoInfo, parse_issue
@@ -199,7 +198,7 @@ type Try = Callable[[ScriptedProvider], tuple[int, str]]
 def connected(home: Home, tmp_path: Path) -> Home:
     create_config(home.config)
     info = RepoInfo(full_name="org/tienda", default_branch="main", private=False, archived=False)
-    register(home, info, Stack.PYTHON, "python -m unittest")
+    register(home, info, "python", "python -m unittest")
     files = {"app.py": "def suma(a, b):\n    return 0\n", "test_app.py": TEST}
     make_bare(tmp_path, files, home.source_of("org/tienda"))
     work = tmp_path / "trabajo"

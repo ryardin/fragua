@@ -11,7 +11,7 @@ from fragua.coder.propose import Project, propose
 from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
-from fragua.config.models import CoderPolicy, Stack, ToolName
+from fragua.config.models import CoderPolicy, ToolName
 from fragua.errors import FraguaError
 from fragua.gitio import git
 from fragua.llm.messages import Reply, ToolCall, ToolResult, ToolResults, Usage, UserMessage
@@ -544,7 +544,7 @@ def test_proposal_from_start_to_finish(scene: Scene, image: str, tmp_path: Path)
     outcome = propose(
         scene.run,
         Coder(scene.router(provider), CoderPolicy(), lambda: None),
-        Project(Stack.PYTHON, bare, "HEAD", "tienda"),
+        Project("python", bare, "HEAD", "tienda"),
         replace(TASK, test_command="python -m unittest"),
         ALL,
         notes.append,
@@ -561,6 +561,6 @@ def test_proposal_from_start_to_finish(scene: Scene, image: str, tmp_path: Path)
 
 def test_role_without_tools_cannot_start(scene: Scene, source: Path) -> None:
     coder = Coder(scene.router(ScriptedProvider([])), CoderPolicy(), lambda: None)
-    project = Project(Stack.PYTHON, source, "HEAD", "r")
+    project = Project("python", source, "HEAD", "r")
     with pytest.raises(FraguaError, match="no tiene herramientas"):
         propose(scene.run, coder, project, TASK, (), lambda _: None)

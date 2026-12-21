@@ -15,7 +15,7 @@ from importlib import resources
 from pathlib import Path
 from typing import IO, Final
 
-from fragua.config.models import Stack
+from fragua import stacks
 from fragua.errors import FraguaError
 from fragua.gitio import git
 
@@ -58,8 +58,6 @@ class Limits:
 
 # Los códigos de la terminal para "no se puede ejecutar" y "no existe".
 _NOT_STARTED: Final = frozenset({126, 127})
-# Lo que dice `python -m algo` si no está; un import que falla dentro de los tests se ve distinto.
-_MISSING_MODULE: Final = re.compile(r"\S*python[\d.]*: No module named \S+")
 
 
 @dataclass(frozen=True)
@@ -78,7 +76,7 @@ class CommandResult:
     def launch_error(self) -> str | None:
         """Por qué el comando ni siquiera arrancó, o `None` si llegó a correr."""
         last = self.output.strip().rpartition("\n")[2].strip()
-        missing = self.exit_code == 1 and _MISSING_MODULE.fullmatch(last)
+        missing = self.exit_code == 1 and stacks.missing_tool(last)
         return last if missing or self.exit_code in _NOT_STARTED else None
 
 
@@ -148,9 +146,9 @@ def check_docker() -> int:
     return int(found[2])
 
 
-def ensure_image(stack: Stack, on_build: Callable[[], None] = lambda: None) -> str:
+def ensure_image(stack: str, on_build: Callable[[], None] = lambda: None) -> str:
     """Imagen con las herramientas del stack. La primera vez se construye en la máquina."""
-    folder = resources.files("fragua").joinpath("images", stack.value)
+    folder = resources.files("fragua").joinpath("images", stacks.profile(stack).name)
     digest = hashlib.sha256()
     for item in sorted(folder.iterdir(), key=lambda item: item.name):
         digest.update(item.name.encode() + b"\0" + item.read_bytes().replace(b"\r\n", b"\n"))
