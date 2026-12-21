@@ -1,5 +1,11 @@
 # Novedades
 
+## Próxima versión
+
+- **`fragua discard`:** marca una propuesta como descartada, sin borrar nada, y `fragua proposals` la muestra así. Se deshace con `--undo`.
+- La ayuda de los comandos y los errores al escribirlos mal salen en castellano.
+- `fragua budget status` y los avisos de presupuesto nombran los niveles y su estado en castellano.
+
 ## 0.2.0
 
 - **`fragua proposals`:** lista las propuestas guardadas y dice si cada una está aplicada, pendiente o desactualizada respecto del código actual del repo.

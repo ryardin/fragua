@@ -27,6 +27,7 @@ _TITLES: Final = {
 _RECORD: Final = "propuesta.json"
 _REPORT: Final = "informe.md"
 _DIFF: Final = "cambio.diff"
+_DISCARDED: Final = "descartada"
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,17 @@ class Saved:
         path = self.folder / _DIFF
         return path if path.is_file() else None
 
+    @property
+    def discarded(self) -> bool:
+        return (self.folder / _DISCARDED).exists()
+
+    def discard(self, at: datetime) -> None:
+        """La marca como descartada. No borra nada: se puede deshacer con `keep`."""
+        (self.folder / _DISCARDED).write_text(f"{at.isoformat()}\n", encoding="utf-8")
+
+    def keep(self) -> None:
+        (self.folder / _DISCARDED).unlink(missing_ok=True)
+
 
 def saved_proposals(root: Path, repo: str | None = None) -> list[Saved]:
     """Las propuestas guardadas, de la más nueva a la más vieja. Saltea las carpetas ilegibles."""
@@ -175,6 +187,17 @@ def saved_proposals(root: Path, repo: str | None = None) -> list[Saved]:
         if (record := _read(folder)) is not None
     ]
     return sorted(found, key=lambda saved: saved.record.created, reverse=True)
+
+
+def saved_proposal(root: Path, folder: Path) -> Saved | None:
+    """La propuesta guardada en esa carpeta, si es una de `root`."""
+    try:
+        folder = folder.resolve(strict=True)
+        folder.relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    record = _read(folder)
+    return None if record is None else Saved(record, folder)
 
 
 def _read(folder: Path) -> Record | None:

@@ -174,7 +174,7 @@ def test_eighty_percent_warns_once_per_day_and_scope(world: World) -> None:
     world.guard().record_compute(run, Decimal("0.01"))
     world.guard().record_compute(run, Decimal("0.01"))  # otra instancia del guard: no repite
     assert len(world.notifier.messages) == 1
-    assert "org/a" in world.notifier.messages[0]
+    assert world.notifier.messages[0].startswith("Presupuesto día de org/a: 16.00 de 20")
     world.clock.advance(timedelta(days=1))
     world.guard().record_compute(run, Decimal(16))
     assert len(world.notifier.messages) == 2
@@ -186,6 +186,7 @@ def test_call_over_the_cap_is_not_made_and_issue_is_paused(world: World) -> None
     with pytest.raises(BudgetExceeded) as caught:
         world.guard().authorize_model_call(world.run(), "example-coder", 0, 10_000)
     assert [status.level for status in caught.value.blocking] == [Level.ISSUE]
+    assert str(caught.value).startswith("presupuesto agotado: issue (")
     assert len(world.ledger.items) == 1
     assert world.checkpoints == ["run-1"]
     assert world.escalator.labels == [("org/a", 12, "needs-human-decision")]
@@ -247,8 +248,8 @@ def test_status_shows_spend_and_limit_of_every_level(config_repo: Path, tmp_path
     state = tmp_path / "state"
     today = datetime.now(UTC)
     ledger = JsonlBudgetLedger(state / "ledger", "central")
-    ledger.append(entry("1.5", ts=today))
-    ledger.append(entry("2", issue=13, ts=today))
+    ledger.append(entry("4.5", ts=today))
+    ledger.append(entry("5", issue=13, ts=today))
     result = CliRunner().invoke(
         app,
         [
@@ -257,14 +258,16 @@ def test_status_shows_spend_and_limit_of_every_level(config_repo: Path, tmp_path
         ],
     )
     assert result.exit_code == 0, result.output
-    rows = {tuple(line.split()[:4]) for line in result.output.splitlines()[1:]}
+    lines = result.output.splitlines()
+    assert lines[0].split() == ["nivel", "clave", "gasto", "límite", "resta", "estado"]
+    rows = {(*line.split()[:4], line.split("  ")[-1]) for line in lines[1:]}
     assert rows == {
-        ("issue", "org/a#12", "1.5000", "5.0000"),
-        ("issue", "org/a#13", "2.0000", "5.0000"),
-        ("day", "org/a", "3.5000", "20.0000"),
-        ("repo", "org/a", "3.5000", "200.0000"),
-        ("instance", "central", "3.5000", "200.0000"),
-        ("global", "global", "3.5000", "300.0000"),
+        ("issue", "org/a#12", "4.5000", "5.0000", "cerca del límite"),
+        ("issue", "org/a#13", "5.0000", "5.0000", "límite alcanzado"),
+        ("día", "org/a", "9.5000", "20.0000", "dentro del límite"),
+        ("repo", "org/a", "9.5000", "200.0000", "dentro del límite"),
+        ("instancia", "central", "9.5000", "200.0000", "dentro del límite"),
+        ("global", "global", "9.5000", "300.0000", "dentro del límite"),
     }
 
 

@@ -1,4 +1,5 @@
 import json
+import shutil
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,7 +19,15 @@ from fragua.github import GitHubError, HttpGitHub, Issue, RepoInfo, parse_issue
 from fragua.gitio import git
 from fragua.home import Home
 from fragua.llm.messages import OnWait, Reply, ToolCall, Usage
-from fragua.proposals import Applied, Proposal, applied, render, save, saved_proposals
+from fragua.proposals import (
+    Applied,
+    Proposal,
+    applied,
+    render,
+    save,
+    saved_proposal,
+    saved_proposals,
+)
 from fragua.scaffold import create_config
 from tests.conftest import commit_all, init_repo
 from tests.fakes import FakeClock, MemoryTraceSink
@@ -321,6 +330,95 @@ def test_listing_compares_each_change_with_the_code(
     assert "lista, aplicada" in output
     monkeypatch.setattr(cli, "clone_url", served_from(work))
     assert "lista, desactualizada" in list_proposals("org/tienda")
+
+
+def test_a_discarded_proposal_keeps_its_files(tmp_path: Path) -> None:
+    save(tmp_path, "try-1", proposal(Status.SOLVED, PASSED), NOW)
+    (saved,) = saved_proposals(tmp_path)
+    files = sorted(path.name for path in saved.folder.iterdir())
+    assert not saved.discarded
+    saved.discard(NOW)
+    saved.discard(NOW)
+    (again,) = saved_proposals(tmp_path)
+    assert again.discarded
+    assert sorted(path.name for path in again.folder.iterdir()) == sorted([*files, "descartada"])
+    again.keep()
+    again.keep()
+    assert not saved_proposals(tmp_path)[0].discarded
+    assert sorted(path.name for path in saved.folder.iterdir()) == files
+
+
+def test_a_proposal_is_found_by_its_folder(tmp_path: Path) -> None:
+    root = tmp_path / "propuestas"
+    save(root, "try-1", proposal(Status.SOLVED, PASSED), NOW)
+    folder = root / "org__tienda" / "12-try-1"
+    found = saved_proposal(root, folder)
+    assert found is not None
+    assert (found.record.issue, found.folder) == (12, folder.resolve())
+    assert saved_proposal(root, folder / ".." / ".." / "org__tienda" / "12-try-1") is not None
+    # Solo carpetas de propuestas guardadas en `root`.
+    assert saved_proposal(root, root) is None
+    assert saved_proposal(root, root / "org__tienda") is None
+    assert saved_proposal(root, folder / "informe.md") is None
+    assert saved_proposal(root, root / "org__tienda" / "nada") is None
+    outside = tmp_path / "afuera" / "org__tienda" / "12-try-1"
+    shutil.copytree(folder, outside)
+    assert saved_proposal(root, outside) is None
+    assert saved_proposal(tmp_path / "no-existe", folder) is None
+    (folder / "propuesta.json").write_text("{", encoding="utf-8")
+    (folder / "informe.md").unlink()
+    assert saved_proposal(root, folder) is None
+
+
+def discard(*args: str) -> tuple[int, str]:
+    result = CliRunner().invoke(cli.app, ["discard", *args])
+    return result.exit_code, f"{result.output}{result.exception or ''}"
+
+
+def test_discarding_from_the_command_line(
+    connected: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "clone_url", served_from(tmp_path / "trabajo"))
+    item = proposal(Status.SOLVED, PASSED)
+    save(connected.proposals, "try-1", item, NOW)
+    save(connected.proposals, "try-2", replace(item, repo="org/suelto"), NOW)
+    folder = connected.proposals / "org__tienda" / "12-try-1"
+
+    code, output = discard("org/tienda#12")
+    assert code == 0, output
+    assert "Propuesta de Org/Tienda#12 descartada. No se borró nada." in output
+    assert f'fragua discard --undo "{folder.resolve()}"' in output
+    listing = list_proposals()
+    assert "lista, descartada  0.5000 USD" in listing
+    assert "descartada: la marcaste con `fragua discard`" in listing
+    assert listing.count("descartada  ") == 1
+    assert "no hay propuestas sin descartar de org/tienda#12" in discard("org/tienda#12")[1]
+
+    code, output = discard("--undo", "https://github.com/org/tienda/issues/12")
+    assert code == 0, output
+    assert "La propuesta de Org/Tienda#12 ya no está descartada." in output
+    assert "descartada  " not in list_proposals()
+    assert "no hay propuestas descartadas de org/tienda#12" in discard("--undo", "org/tienda#12")[1]
+
+    # Con más de una del mismo issue, hay que elegir por carpeta.
+    save(connected.proposals, "try-3", item, NOW + timedelta(hours=1))
+    code, output = discard("org/tienda#12")
+    assert code == 1
+    assert "hay 2 propuestas de org/tienda#12. Indicá cuál con su carpeta:" in output
+    assert f"2026-12-21 14:00  lista  {connected.proposals}" in output
+    assert f"2026-12-21 13:00  lista  {folder}" in output
+    code, output = discard(str(folder))
+    assert code == 0, output
+    assert "lista, descartada" in list_proposals("org/tienda")
+    # La otra queda sola sin descartar.
+    assert discard("org/tienda#12")[0] == 0
+
+    for text in ("org/tienda#13", "org/otro#12"):
+        assert discard(text)[0] == 1
+    code, output = discard(str(tmp_path))
+    assert code == 1
+    assert "no es un issue ni la carpeta de una propuesta guardada" in output
+    assert not list(tmp_path.glob("descartada"))
 
 
 # --- Comando

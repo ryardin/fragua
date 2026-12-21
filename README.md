@@ -42,6 +42,8 @@ Al final muestra el cambio, el resultado de los tests, los intentos y el costo, 
 
 `fragua proposals` lista las propuestas guardadas, de la más nueva a la más vieja. Compara cada cambio con el código actual del repo y dice si está **aplicada** (el código ya lo tiene), **pendiente** (se puede aplicar) o **desactualizada** (el código cambió: conviene volver a correr `fragua try`).
 
+Si una propuesta no te sirve, `fragua discard owner/repo#12` la marca como **descartada**: no se borra nada y `fragua proposals` la sigue mostrando, con esa marca. Si el issue tiene más de una propuesta, indicá cuál con la carpeta que muestra `fragua proposals`. Para deshacerlo, agregá `--undo`.
+
 Revisá siempre el cambio: que los tests pasen no garantiza que resuelva el issue. Si el repo no tiene tests, `fragua connect` propone comprobar solo que el código de Python compile, y el informe avisa que la verificación fue limitada; podés indicar otro comando con `--test-command`. Si el repo es público, cualquiera puede escribir en sus issues; el informe avisa cuando un texto parece dar órdenes a la IA, pero puede no detectarlo.
 
 El agente no puede modificar los workflows de GitHub ni la carpeta `.fragua/` del repo. La cantidad de correcciones y de pasos se ajusta en `global_policies.yaml`, en `coder`.
@@ -163,6 +165,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |
 | `fragua proposals [owner/repo]` | Lista las propuestas guardadas y si el código ya las tiene |
+| `fragua discard owner/repo#12` | Marca una propuesta como descartada, sin borrarla |
 | `fragua config validate <carpeta>` | Valida la configuración |
 | `fragua config show` | Muestra la configuración en uso |
 | `fragua model use proveedor/modelo` | Cambia el modelo de IA |
