@@ -13,7 +13,7 @@ from decimal import Decimal
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Final
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -29,6 +29,7 @@ from fragua.config.edit import require_config, use_model
 from fragua.config.loader import (
     ROUTING,
     DirectoryTree,
+    UnregisteredRepo,
     load_candidate,
     load_pinned,
     load_tree,
@@ -63,7 +64,7 @@ from fragua.github import (
     parse_issue,
     parse_repo_name,
 )
-from fragua.gitio import git, remove_tree
+from fragua.gitio import GitError, git, remove_tree
 from fragua.home import default_home
 from fragua.llm.claude import NAME as ANTHROPIC
 from fragua.llm.compatible import LOCAL
@@ -73,7 +74,15 @@ from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.events import TraceEvent
 from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
-from fragua.proposals import Proposal, printable, render, save
+from fragua.proposals import (
+    Proposal,
+    Saved,
+    applied,
+    printable,
+    render,
+    save,
+    saved_proposals,
+)
 from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
@@ -501,7 +510,7 @@ def try_issue(
         seconds=time.monotonic() - started,
         notices=tuple(progress.notices),
     )
-    saved = save(default_home().proposals, run.run_id, proposal)
+    saved = save(default_home().proposals, run.run_id, proposal, utc_now())
     typer.echo(f"\n{render(proposal)}")
     if saved.diff:
         lines = printable(outcome.diff).splitlines()
@@ -514,6 +523,83 @@ def try_issue(
     typer.echo("No se modificó nada en GitHub.")
     if outcome.status is not Status.SOLVED:
         raise typer.Exit(1)
+
+
+_RESULTS: Final = {
+    Status.SOLVED: "lista",
+    Status.NO_CHANGES: "sin cambios",
+    Status.EXHAUSTED: "no lo logró",
+    Status.INTERRUPTED: "interrumpida",
+}
+
+
+@app.command("proposals")
+def list_proposals(
+    *,
+    repo: Annotated[str | None, typer.Argument(help="owner/repo; sin indicarlo, todos")] = None,
+    config_repo: ConfigRepo,
+    config_ref: ConfigRef = None,
+) -> None:
+    """Lista las propuestas guardadas y si el código del repo ya tiene cada cambio."""
+    found = saved_proposals(default_home().proposals, repo)
+    if not found:
+        typer.echo("No hay propuestas guardadas. Se crean con `fragua try owner/repo#12`.")
+        return
+    config = load_pinned(config_repo, config_ref).config
+    token = os.environ.get(TOKEN_VARIABLE) or None
+    groups: dict[str, list[Saved]] = {}
+    for saved in found:
+        groups.setdefault(saved.record.repo.lower(), []).append(saved)
+    for items in groups.values():
+        try:
+            entry = config.repo(items[0].record.repo)
+        except UnregisteredRepo:
+            entry = None
+        current = _current_code(entry, token)
+        typer.echo(f"{entry.name if entry else items[0].record.repo}{current[1]}")
+        for saved in items:
+            record = saved.record
+            state = _RESULTS[record.status]
+            if record.status is Status.SOLVED and saved.diff is not None:
+                state += f", {_applied_state(current[0], saved.diff)}"
+            typer.echo(
+                f"  #{record.issue}  {record.created:%Y-%m-%d}  {state}  "
+                f"{record.cost_usd:.4f} USD  {printable(record.title)}"
+            )
+            typer.echo(f"      {saved.folder}")
+    typer.echo(
+        "\naplicada: el código ya tiene el cambio. pendiente: se puede aplicar con `git apply`. "
+        "desactualizada: el código cambió; conviene volver a correr `fragua try`."
+    )
+
+
+def _current_code(
+    entry: RepoEntry | None, token: str | None
+) -> tuple[tuple[Path, str] | None, str]:
+    """Copia del repo y commit de hoy de su rama, y cómo presentarlo. Sin copia no compara."""
+    if entry is None:
+        return None, " (ya no está conectado: no se compara con el código)"
+    source = default_home().source_of(entry.name)
+    if not source.is_dir():
+        return None, " (falta la copia: ejecutá `fragua connect`)"
+    try:
+        commit = update_source(
+            source, clone_url(entry.name), entry.base_branch, git_credentials(token)
+        )
+        note = ""
+    except FraguaError:
+        commit = git(source, "rev-parse", f"refs/heads/{entry.base_branch}").strip()
+        note = ", no se pudo actualizar: según la última copia bajada"
+    return (source, commit), f" (comparado con {entry.base_branch} {commit[:7]}{note})"
+
+
+def _applied_state(current: tuple[Path, str] | None, diff: Path) -> str:
+    if current is None:
+        return "sin comprobar"
+    try:
+        return applied(*current, diff.read_text(encoding="utf-8")).value
+    except (OSError, GitError):
+        return "sin comprobar"
 
 
 @model_app.command("check")

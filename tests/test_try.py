@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,9 +18,9 @@ from fragua.github import GitHubError, HttpGitHub, Issue, RepoInfo, parse_issue
 from fragua.gitio import git
 from fragua.home import Home
 from fragua.llm.messages import OnWait, Reply, ToolCall, Usage
-from fragua.proposals import Proposal, render, save
+from fragua.proposals import Applied, Proposal, applied, render, save, saved_proposals
 from fragua.scaffold import create_config
-from tests.conftest import commit_all
+from tests.conftest import commit_all, init_repo
 from tests.fakes import FakeClock, MemoryTraceSink
 from tests.helpers import make_run, replace_in
 from tests.test_llm import ScriptedProvider
@@ -195,11 +196,131 @@ def test_report_has_no_control_sequences_or_secrets() -> None:
 def test_saved_diff_is_exact(tmp_path: Path) -> None:
     item = proposal(Status.SOLVED, PASSED)
     item = replace(item, outcome=replace(item.outcome, diff="+a\r\n+ñ\x1b\n"))
-    saved = save(tmp_path, "try-1", item)
+    saved = save(tmp_path, "try-1", item, NOW)
     assert saved.diff
     assert saved.diff.read_bytes() == "+a\r\n+ñ\x1b\n".encode()
     assert saved.report == tmp_path / "org__tienda" / "12-try-1" / "informe.md"
-    assert save(tmp_path, "try-2", proposal(Status.NO_CHANGES)).diff is None
+    assert save(tmp_path, "try-2", proposal(Status.NO_CHANGES), NOW).diff is None
+
+
+# --- Propuestas guardadas
+
+NOW = datetime(2026, 12, 21, 13, 0, tzinfo=UTC)
+
+
+def test_saved_proposals_newest_first(tmp_path: Path) -> None:
+    save(tmp_path, "try-1", proposal(Status.SOLVED, PASSED), NOW)
+    save(tmp_path, "try-2", proposal(Status.EXHAUSTED, FAILED), NOW + timedelta(hours=1))
+    other = replace(proposal(Status.NO_CHANGES), repo="org/otro")
+    save(tmp_path, "try-3", other, NOW - timedelta(days=1))
+    (tmp_path / "org__tienda" / "roto").mkdir()
+    (tmp_path / "org__tienda" / "roto" / "propuesta.json").write_text("{", encoding="utf-8")
+
+    found = saved_proposals(tmp_path)
+    assert [(s.record.repo, s.record.status) for s in found] == [
+        ("Org/Tienda", Status.EXHAUSTED),
+        ("Org/Tienda", Status.SOLVED),
+        ("org/otro", Status.NO_CHANGES),
+    ]
+    record = found[1].record
+    assert (record.issue, record.title, record.commit) == (12, "La suma resta", "a" * 40)
+    assert (record.cost_usd, record.created) == (Decimal("0.5"), NOW)
+    assert found[1].diff == found[1].folder / "cambio.diff"
+    assert found[2].diff is None
+    assert [s.record.status for s in saved_proposals(tmp_path, "ORG/otro")] == [Status.NO_CHANGES]
+    assert saved_proposals(tmp_path, "org/nada") == []
+    assert saved_proposals(tmp_path / "no-existe") == []
+
+
+@pytest.mark.parametrize("status", list(Status))
+def test_proposals_saved_before_the_record_are_listed(tmp_path: Path, status: Status) -> None:
+    save(tmp_path, "try-1", proposal(status, PASSED), NOW)
+    (folder,) = (tmp_path / "org__tienda").iterdir()
+    with_record = saved_proposals(tmp_path)[0].record
+    (folder / "propuesta.json").unlink()
+    (old,) = saved_proposals(tmp_path)
+    assert old.record.model_dump(exclude={"created"}) == with_record.model_dump(exclude={"created"})
+    # Un informe que no se entiende no se lista.
+    report = folder / "informe.md"
+    report.write_text(report.read_text("utf-8").replace("- Costo: 0.5000", "- Costo: x"), "utf-8")
+    assert saved_proposals(tmp_path) == []
+
+
+def test_whether_the_code_already_has_the_change(tmp_path: Path) -> None:
+    work = tmp_path / "w"
+    init_repo(work)
+    app = work / "app.py"
+    app.write_text("def suma(a, b):\n    return a - b\n", "utf-8", newline="\n")
+    base = commit_all(work)
+    app.write_text("def suma(a, b):\n    return a + b\n", "utf-8", newline="\n")
+    diff = git(work, "diff")
+    fixed = commit_all(work)
+    app.write_text("def suma(a, b):\n    return b - a\n", "utf-8", newline="\n")
+    other = commit_all(work)
+    assert applied(work, base, diff) is Applied.PENDING
+    assert applied(work, fixed, diff) is Applied.APPLIED
+    assert applied(work, other, diff) is Applied.STALE
+    assert git(work, "status", "--porcelain") == ""
+
+
+def served_from(path: Path) -> Callable[[str], str]:
+    def url(_: str) -> str:
+        return str(path)
+
+    return url
+
+
+def list_proposals(*args: str) -> str:
+    result = CliRunner().invoke(cli.app, ["proposals", *args])
+    assert result.exit_code == 0, f"{result.output}{result.exception}"
+    return result.output
+
+
+def test_listing_compares_each_change_with_the_code(
+    connected: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "No hay propuestas guardadas" in list_proposals()
+    work = tmp_path / "trabajo"
+    app = work / "app.py"
+    app.write_text("def suma(a, b):\n    return a + b\n", "utf-8", newline="\n")
+    diff = git(work, "diff")
+    git(work, "checkout", "--", "app.py")
+    item = proposal(Status.SOLVED, PASSED)
+    save(
+        connected.proposals,
+        "try-1",
+        replace(item, outcome=replace(item.outcome, diff=diff)),
+        NOW,
+    )
+    failed = replace(proposal(Status.EXHAUSTED, FAILED), repo="org/tienda")
+    save(connected.proposals, "try-2", failed, NOW - timedelta(days=1))
+    save(connected.proposals, "try-3", replace(item, repo="org/suelto"), NOW)
+    monkeypatch.setattr(cli, "clone_url", served_from(work))
+
+    output = list_proposals()
+    head = git(work, "rev-parse", "HEAD")[:7]
+    assert f"org/tienda (comparado con main {head})" in output
+    assert "#12  2026-12-21  lista, pendiente  0.5000 USD  La suma resta" in output
+    assert "#12  2026-12-20  no lo logró  0.5000 USD" in output
+    assert "org/suelto (ya no está conectado" in output
+    assert "lista, sin comprobar" in output
+    assert str(connected.proposals / "org__tienda" / "12-try-1") in output
+
+    app.write_text("def suma(a, b):\n    return a + b\n", "utf-8", newline="\n")
+    commit_all(work)
+    output = list_proposals("org/tienda")
+    assert "lista, aplicada" in output
+    assert "org/suelto" not in output
+
+    app.write_text("def suma(a, b):\n    return b + a\n", "utf-8", newline="\n")
+    commit_all(work)
+    # Si no puede actualizar la copia, compara con la última que bajó.
+    monkeypatch.setattr(cli, "clone_url", served_from(tmp_path / "no-existe"))
+    output = list_proposals("org/tienda")
+    assert "no se pudo actualizar: según la última copia bajada" in output
+    assert "lista, aplicada" in output
+    monkeypatch.setattr(cli, "clone_url", served_from(work))
+    assert "lista, desactualizada" in list_proposals("org/tienda")
 
 
 # --- Comando
@@ -312,7 +433,7 @@ def test_unsolved_issue_is_an_error_with_its_report(
     assert "El Coder no propuso cambios" in output
     assert "Falta información" in output
     (folder,) = connected.proposals.glob("org__tienda/*")
-    assert [path.name for path in folder.iterdir()] == ["informe.md"]
+    assert sorted(path.name for path in folder.iterdir()) == ["informe.md", "propuesta.json"]
 
 
 def test_tests_that_cannot_start_stop_before_calling_the_model(
