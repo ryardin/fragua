@@ -95,7 +95,7 @@ Los agentes envían al proveedor el pedido y las partes del código que necesite
 
 ### Probar qué tan bien resuelve un modelo
 
-`fragua evals measure` le da al modelo del Coder 20 issues de ejemplo con solución conocida y cuenta cuántos resuelve:
+`fragua evals measure` le da al modelo del Coder los 20 issues de [fragua-tienda](https://github.com/ryardin/fragua-tienda), una tienda de ejemplo con errores conocidos y tests propios, y cuenta cuántos resuelve:
 
 ```sh
 fragua evals measure --max-usd 1 --cases 3    # una prueba corta, con los 3 primeros
@@ -103,6 +103,8 @@ fragua evals measure --max-usd 5              # los 20; los ya hechos no se repi
 ```
 
 - **Cuenta como resuelto** si pasa los tests del proyecto y además otros que el modelo no ve.
+- **Siempre la misma versión:** baja el repo de GitHub en un commit fijo. Con `--example local` usa una copia incluida en Fragua, sin tests propios y sin bajar nada.
+- El informe dice también en cuántas propuestas los tests nuevos fallan sin el arreglo, o sea, si lo prueban.
 - **`--max-usd` es el tope de toda la medición.** Los límites de tu configuración también valen. Si el modelo es gratuito, no hace falta.
 - **Si se corta** por la cuota del proveedor, la conexión o Ctrl+C, repetí el mismo comando: sigue desde el último issue terminado.
 - **Si avanza lento,** la pantalla dice si el proveedor frenó los pedidos o si el modelo tarda en responder.

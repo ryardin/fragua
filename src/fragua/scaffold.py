@@ -1,6 +1,7 @@
 """Crea el punto de partida de un usuario nuevo: su `fragua-config` y un dataset de ejemplo."""
 
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Annotated, Final
 
@@ -9,7 +10,7 @@ from pydantic import Field, TypeAdapter
 
 from fragua import stacks
 from fragua.config.loader import DirectoryTree, load_tree
-from fragua.config.models import StrictModel
+from fragua.config.models import RepoName, StrictModel
 from fragua.errors import FraguaError
 from fragua.evals.datasets import load_dataset
 from fragua.gitio import commit, git
@@ -59,47 +60,84 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-def create_example_dataset(target: Path) -> None:
-    """Dataset completo y sin repos externos.
+class GitHubExample(StrictModel):
+    """La tienda publicada en GitHub: dónde está y cómo se prueba."""
 
-    El primer commit es el proyecto de ejemplo y el segundo lo reemplaza por el dataset: así cada
-    caso parte de un commit del mismo repo y el dataset funciona en cualquier clon.
-    """
-    _require_empty(target)
-    example = TEMPLATES / "evals-example"
+    repo: RepoName
+    source: str
+    base_commit: str
+    verify: tuple[str, ...]
+    acceptance: tuple[str, ...]
+
+
+def github_example() -> GitHubExample:
+    text = (TEMPLATES / "evals-example" / "github.yaml").read_text(encoding="utf-8")
+    return GitHubExample.model_validate(yaml.safe_load(text))
+
+
+def _reference_diffs(project: Path) -> list[tuple[ExampleCase, str]]:
+    """La solución de referencia de cada caso, aplicada sobre el proyecto de a una."""
+    found: list[tuple[ExampleCase, str]] = []
+    for case in example_cases():
+        source = project / case.file
+        original = source.read_text(encoding="utf-8")
+        if original.count(case.old) != 1:
+            raise FraguaError(f"caso de ejemplo inválido: {case.title}")
+        _write(source, original.replace(case.old, case.new))
+        found.append((case, git(project, "diff", "--no-color", "--no-ext-diff")))
+        _write(source, original)
+    return found
+
+
+def _copy_project(target: Path) -> str:
     shutil.copytree(
-        example / "project",
+        TEMPLATES / "evals-example" / "project",
         target,
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     git(target, "init", "--quiet", "--initial-branch=main")
     git(target, "config", "core.autocrlf", "false")
-    base = _commit(target, "Proyecto de ejemplo")
+    return _commit(target, "Proyecto de ejemplo")
 
-    golden: list[tuple[ExampleCase, str]] = []
-    for case in example_cases():
-        source = target / case.file
-        original = source.read_text(encoding="utf-8")
-        if original.count(case.old) != 1:
-            raise FraguaError(f"caso de ejemplo inválido: {case.title}")
-        _write(source, original.replace(case.old, case.new))
-        golden.append((case, git(target, "diff", "--no-color", "--no-ext-diff")))
-        _write(source, original)
 
-    git(target, "rm", "--quiet", "-r", ".")
+def create_example_dataset(target: Path, *, online: bool = False) -> None:
+    """Dataset completo de la tienda de ejemplo.
+
+    Sin `online`, no usa repos externos: el primer commit es el proyecto y el segundo lo reemplaza
+    por el dataset, así cada caso parte de un commit del mismo repo y funciona en cualquier clon.
+    Con `online`, cada caso parte del repo de la tienda en GitHub, que además tiene tests propios.
+    """
+    _require_empty(target)
+    example = TEMPLATES / "evals-example"
+    if online:
+        remote = github_example()
+        repo, source, base = remote.repo, remote.source, remote.base_commit
+        verify, acceptance = list(remote.verify), list(remote.acceptance)
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
+            _copy_project(Path(folder))
+            golden = _reference_diffs(Path(folder))
+        git(target, "init", "--quiet", "--initial-branch=main")
+        git(target, "config", "core.autocrlf", "false")
+    else:
+        repo, source, base = EXAMPLE_REPO, ".", _copy_project(target)
+        verify = [stacks.PLACEHOLDER, "scripts/verify.py"]
+        acceptance = [stacks.PLACEHOLDER, "acceptance_test.py"]
+        golden = _reference_diffs(target)
+        git(target, "rm", "--quiet", "-r", ".")
     for number, (case, diff) in enumerate(golden, start=1):
-        folder = target / "golden_set" / EXAMPLE_REPO.replace("/", "__") / f"{number:02}"
+        folder = target / "golden_set" / repo.replace("/", "__") / f"{number:02}"
         spec = {
             "schema_version": 1,
-            "repo": EXAMPLE_REPO,
+            "repo": repo,
             "issue": number,
             "title": case.title,
             "body": case.body,
-            "source": ".",
+            "source": source,
             "base_commit": base,
-            "verify": [stacks.PLACEHOLDER, "scripts/verify.py"],
-            "acceptance": [stacks.PLACEHOLDER, "acceptance_test.py"],
+            "verify": verify,
+            "acceptance": acceptance,
         }
         _write(folder / "case.yaml", yaml.safe_dump(spec, allow_unicode=True, sort_keys=False))
         _write(folder / "reference.diff", diff)

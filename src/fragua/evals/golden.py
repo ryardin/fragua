@@ -83,7 +83,7 @@ class GoldenResult:
 
 
 def _checkout(case: GoldenCase, target: Path) -> None:
-    git(case.source, "clone", "--quiet", "--no-checkout", str(case.source), str(target))
+    git(target.parent, "clone", "--quiet", "--no-checkout", str(case.source), str(target))
     git(target, "checkout", "--quiet", "--detach", case.spec.base_commit)
 
 

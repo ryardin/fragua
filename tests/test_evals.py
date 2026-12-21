@@ -1,3 +1,4 @@
+import dataclasses
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -32,7 +33,7 @@ from fragua.evals.report import EvalReport, Kpi, KpiStats, aggregate, compute_kp
 from fragua.gitio import git
 from tests.conftest import TEMPLATE, commit_all, init_repo
 from tests.fakes import FakeClock
-from tests.helpers import SHA
+from tests.helpers import SHA, replace_in
 
 MARGINS = load_tree(DirectoryTree(TEMPLATE)).policies.evals.margins
 VERIFY = "import calc; assert calc.add(0, 0) == 0"
@@ -409,3 +410,36 @@ def test_repeat_must_be_positive(dataset: Dataset) -> None:
             repeat=0,
             clock=FakeClock(),
         )
+
+
+@pytest.mark.parametrize(
+    ("source", "remote"),
+    [
+        ("https://github.com/org/calc", True),
+        ("https://github.com/org/calc.js", True),
+        ("https://github.com/org/calc/../otro", False),
+        ("https://gitlab.com/org/calc", False),
+        ("http://github.com/org/calc", False),
+        ("../calc", False),
+    ],
+)
+def test_golden_source_is_a_github_repo_or_a_folder(
+    dataset_dir: Path, source: str, remote: bool
+) -> None:
+    case = dataset_dir / "golden_set" / "org__calc" / "7" / "case.yaml"
+    replace_in(case, "source: ../calc", f"source: {source}")
+    (found,) = load_dataset(dataset_dir).golden
+    if remote:
+        assert found.source == source
+    else:
+        assert found.source == (dataset_dir / source).resolve()
+
+
+def test_golden_case_clones_from_an_address(dataset: Dataset) -> None:
+    # Como un repo de GitHub: el origen es una dirección, no una carpeta.
+    case = dataset.golden[0]
+    assert isinstance(case.source, Path)
+    remote = dataclasses.replace(case, source=case.source.as_uri())
+    solver = FixedSolver(case.reference_diff)
+    result = run_golden_case(remote, solver, HostCommandRunner(timeout_seconds=60))
+    assert result.resolved

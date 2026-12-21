@@ -1,0 +1,7 @@
+# El mismo proyecto y los mismos issues, publicados en GitHub con tests propios.
+# `base_commit` fija la versión: la medición no cambia aunque el repo cambie.
+repo: ryardin/fragua-tienda
+source: https://github.com/ryardin/fragua-tienda
+base_commit: ec4a5a6e2cc5fc4e0fce5a66a3f1041c5045c593
+verify: ["{python}", "-m", "pytest"]
+acceptance: ["{python}", "acceptance_test.py"]

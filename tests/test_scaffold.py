@@ -6,12 +6,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from fragua import stacks
 from fragua.cli.main import app
 from fragua.config.loader import load_pinned
 from fragua.config.models import Mode
+from fragua.evals.datasets import load_dataset
 from fragua.evals.report import EvalReport, Kpi
 from fragua.gitio import git
-from fragua.scaffold import TEMPLATES, create_example_dataset, example_cases
+from fragua.scaffold import TEMPLATES, create_example_dataset, example_cases, github_example
 
 
 @pytest.mark.scenario("DIST-001-S1")
@@ -33,6 +35,19 @@ def test_existing_content_is_never_touched(tmp_path: Path, command: list[str]) -
     assert "no está vacía" in str(result.exception)
     assert [path.name for path in tmp_path.iterdir()] == ["repos.yaml"]
     assert (tmp_path / "repos.yaml").read_text("utf-8") == "mío"
+
+
+def test_the_example_is_the_github_store_unless_asked(tmp_path: Path) -> None:
+    runner = CliRunner()
+    assert runner.invoke(app, ["evals", "example", str(tmp_path / "gh")]).exit_code == 0
+    local = ["evals", "example", str(tmp_path / "local"), "--example", "local"]
+    assert runner.invoke(app, local).exit_code == 0
+    sources = {
+        name: {case.source for case in load_dataset(tmp_path / name).golden}
+        for name in ("gh", "local")
+    }
+    assert sources["gh"] == {github_example().source}
+    assert all(isinstance(source, Path) for source in sources["local"])
 
 
 @pytest.mark.scenario("DIST-002-S1")
@@ -60,7 +75,8 @@ def test_first_tag_can_be_published_with_the_example(tmp_path: Path) -> None:
     config, dataset, reports = tmp_path / "config", tmp_path / "evals", tmp_path / "reports"
     assert runner.invoke(app, ["init", str(config)]).exit_code == 0
     sha = git(config, "rev-parse", "HEAD").strip()
-    assert runner.invoke(app, ["evals", "example", str(dataset)]).exit_code == 0
+    example = ["evals", "example", str(dataset), "--example", "local"]
+    assert runner.invoke(app, example).exit_code == 0
     assert not git(dataset, "status", "--porcelain")
     # Un clon alcanza: el dataset no depende de ningún otro repo.
     clone = tmp_path / "clon"
@@ -75,6 +91,26 @@ def test_first_tag_can_be_published_with_the_example(tmp_path: Path) -> None:
     assert len(report.runs[0].golden) == 20
     assert report.kpis[Kpi.GOLDEN_RESOLUTION].median == 1
     assert runner.invoke(app, ["evals", "gate", *shared, "--candidate", sha]).exit_code == 0
+
+
+def test_github_example_has_the_same_cases_on_the_published_repo(tmp_path: Path) -> None:
+    create_example_dataset(tmp_path / "local")
+    create_example_dataset(tmp_path / "github", online=True)
+    local, online = (load_dataset(tmp_path / name).golden for name in ("local", "github"))
+    remote = github_example()
+    assert len(online) == len(local) == 20
+    for mine, published in zip(local, online, strict=True):
+        assert published.source == remote.source == "https://github.com/ryardin/fragua-tienda"
+        assert published.spec.base_commit == remote.base_commit
+        assert published.spec.repo == "ryardin/fragua-tienda"
+        assert published.spec.verify == (stacks.PLACEHOLDER, "-m", "pytest")
+        assert (published.spec.title, published.reference_diff) == (
+            mine.spec.title,
+            mine.reference_diff,
+        )
+        tests = (published.acceptance_dir / "acceptance_test.py").read_text("utf-8")
+        assert tests == (mine.acceptance_dir / "acceptance_test.py").read_text("utf-8")
+    assert load_dataset(tmp_path / "github").gaps() == ()
 
 
 def test_every_example_defect_is_caught_by_its_acceptance_test(tmp_path: Path) -> None:
