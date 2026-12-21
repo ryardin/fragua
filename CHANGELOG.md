@@ -1,17 +1,19 @@
 # Novedades
 
-## Sin publicar
+## 0.2.0
 
+- **`fragua proposals`:** lista las propuestas guardadas y dice si cada una está aplicada, pendiente o desactualizada respecto del código actual del repo.
 - **Repos sin tests:** `fragua connect` propone comprobar que el código compile, el agente no agrega tests si el issue no los pide y el informe avisa que la verificación fue limitada.
 - **Tests que prueban el arreglo:** si el agente agrega o cambia tests, Fragua los corre sobre el código original y avisa si pasan igual.
-- La explicación del agente sale en el idioma del issue.
-- Menos avisos falsos de texto sospechoso en el código, como `print(secrets.token_hex())`.
-- **Perfiles de lenguaje:** todo lo que depende del lenguaje de un repo está en un perfil por lenguaje (Python y Node). Sumar uno no exige tocar el resto.
-- **`fragua proposals`:** lista las propuestas guardadas y dice si cada una está aplicada, pendiente o desactualizada respecto del código actual.
-- `fragua connect` muestra el comando de tests detectado y se acepta con Enter; si se responde "y" o "sí", avisa en vez de guardarlo como comando.
-- El README explica cómo cargar la clave en la terminal y qué hacer si no se reconoce `fragua`.
 - **Cuenta sin saldo:** si el proveedor rechaza el pedido por falta de crédito o de cuota, Fragua lo dice en palabras simples y no reintenta en vano.
-- **La medición usa [fragua-tienda](https://github.com/ryardin/fragua-tienda),** un repo público con tests propios; la copia local anterior sigue con `--example local`.
+- **La medición usa [fragua-tienda](https://github.com/ryardin/fragua-tienda),** un repo público con tests propios. La copia incluida sigue disponible con `--example local`.
+- **Perfiles de lenguaje:** todo lo que depende del lenguaje de un repo está en un perfil por lenguaje (Python y Node). Sumar uno no exige tocar el resto.
+- La explicación del agente sale en el idioma del issue.
+- `fragua connect` muestra el comando de tests detectado y se acepta con Enter. Si se responde "y" o "sí", avisa en vez de guardarlo como comando.
+- Menos avisos falsos de texto sospechoso en el código, como `print(secrets.token_hex())`.
+- El README explica cómo cargar la clave en la terminal y qué hacer si no se reconoce `fragua`.
+
+Para actualizar: `uv tool install --force git+https://github.com/ryardin/fragua@v0.2.0`.
 
 ## 0.1.0
 
