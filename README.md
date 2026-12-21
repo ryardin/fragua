@@ -138,6 +138,16 @@ Los issues de ejemplo son chicos: sirven para comparar modelos, no para saber cu
 
 Creá en GitHub un [token de acceso *fine-grained*](https://github.com/settings/personal-access-tokens/new) limitado a ese repo, con permiso de **solo lectura** sobre *Contents* e *Issues*, y guardalo en la variable de entorno `FRAGUA_GITHUB_TOKEN`. Fragua no lo escribe en disco.
 
+### Tu GitHub App
+
+Para escribir en GitHub, Fragua usa una GitHub App tuya, no tu cuenta. Así los PRs no salen a tu nombre y podés aprobarlos vos. Por ahora, `fragua connect` la usa para comprobar que está instalada en el repo y qué protecciones tiene su rama principal.
+
+```bash
+fragua app create              # en tu cuenta; --org mi-org para una organización
+```
+
+Se abre el navegador con la App ya armada: confirmá en GitHub y después instalala en los repos donde va a trabajar Fragua. La App pide escribir contenido, pull requests, issues y checks, y leer Actions. No pide permiso para cambiar los workflows de CI ni la configuración del repo. Su clave privada queda en `~/.fragua/secrets/`, legible solo por tu usuario. `fragua app show` comprueba que GitHub la acepta.
+
 ## Dónde queda cada cosa
 
 Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés actualizarla o desinstalarla sin perderlos. Las carpetas donde ya trabajás no se tocan.
@@ -150,6 +160,7 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | `~/.fragua/measurements/` | Las mediciones de `fragua evals measure` |
 | `~/.fragua/example-dataset-github/` | Los issues de ejemplo con los que mide (`example-dataset/` con `--example local`) |
 | `~/.fragua/state/` | Historial, costos y kill switch |
+| `~/.fragua/secrets/` | La clave de tu GitHub App |
 
 En Windows, `~` es `C:\Users\<usuario>`. Para usar otra ubicación, definí la variable `FRAGUA_HOME`.
 
@@ -161,6 +172,8 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | :--- | :--- |
 | `fragua init` | Crea tu configuración |
 | `fragua connect owner/repo` | Conecta un repo o actualiza su copia |
+| `fragua app create` | Crea tu GitHub App |
+| `fragua app show` | Muestra tu GitHub App y comprueba su clave |
 | `fragua doctor` | Comprueba Docker y el aislamiento |
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |

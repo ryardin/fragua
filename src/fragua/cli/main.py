@@ -3,10 +3,12 @@
 import io
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
 import uuid
+import webbrowser
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -19,6 +21,13 @@ from zoneinfo import ZoneInfo
 import httpx
 import typer
 
+from fragua.app.create import exchange, manifest_server
+from fragua.app.credentials import AppCredentials
+from fragua.app.credentials import load as load_credentials
+from fragua.app.credentials import save as save_credentials
+from fragua.app.protection import describe as describe_protection
+from fragua.app.protection import read_protection
+from fragua.app.tokens import GitHubApp, describe_permissions
 from fragua.budget.entries import JsonlBudgetLedger
 from fragua.budget.guard import BudgetGuard, WarningLog
 from fragua.budget.policy import LEVEL_NAMES, Action, Scope, evaluate
@@ -108,6 +117,8 @@ app.add_typer(model_app, name="model")
 app.add_typer(mode_app, name="mode")
 app.add_typer(budget_app, name="budget")
 app.add_typer(evals_app, name="evals")
+github_app = typer.Typer(no_args_is_help=True, help="Tu GitHub App: con ella Fragua abre PRs")
+app.add_typer(github_app, name="app")
 
 
 def _show_version(wanted: bool) -> None:
@@ -309,7 +320,101 @@ def connect_repo(
     typer.echo(f"  Rama base: {entry.base_branch}")
     typer.echo(f"  Tests: {entry.test_command}")
     typer.echo(f"  Copia del código: {candidate.path}")
+    _report_app(load_credentials(default_home().secrets), entry.name, entry.base_branch)
     typer.echo("Para comprobar si tu máquina puede correr sus tests: fragua doctor")
+
+
+def _http() -> httpx.Client:
+    return httpx.Client(timeout=30)
+
+
+def _report_app(credentials: AppCredentials | None, repo: str, branch: str) -> None:
+    """Si la App puede trabajar en el repo y qué protecciones le faltan a la rama base."""
+    if credentials is None:
+        typer.echo("Para que Fragua abra PRs en este repo, creá tu App: fragua app create")
+        return
+    try:
+        with _http() as client:
+            github = GitHubApp(client, credentials)
+            installation = github.installation(repo)
+            if installation is None:
+                typer.echo(
+                    f"La App {credentials.slug} no está instalada en {repo}. Para que Fragua "
+                    f"abra PRs ahí, instalala: {credentials.install_url}"
+                )
+                return
+            if missing := installation.missing_permissions():
+                typer.echo(
+                    f"A la App {credentials.slug} le faltan permisos en {repo}: "
+                    f"{describe_permissions(missing)}. Aceptalos en {credentials.html_url}"
+                )
+                return
+            with github.run_token(repo) as token:
+                secret = token.token.get_secret_value()
+                protection = read_protection(client, secret, repo, branch)
+    except GitHubError as exc:
+        _warn(f"No se pudo revisar la App en {repo}: {exc}")
+        return
+    typer.echo(f"La App {credentials.slug} está instalada en {repo}.")
+    for line in describe_protection(protection, branch):
+        typer.echo(line)
+
+
+_WAIT_FOR_GITHUB: Final = 15 * 60
+
+
+@github_app.command("create")
+def app_create(
+    organization: Annotated[
+        str | None, typer.Option("--org", help="Crearla en esta organización, no en tu cuenta")
+    ] = None,
+    name: Annotated[
+        str | None, typer.Option(help="Nombre de la App; también se puede cambiar en GitHub")
+    ] = None,
+    replace: Annotated[
+        bool, typer.Option("--replace", help="Reemplazar la App que Fragua tiene guardada")
+    ] = False,
+) -> None:
+    """Crea tu GitHub App, con la que Fragua abre PRs sin usar tu cuenta."""
+    home = default_home()
+    existing = load_credentials(home.secrets)
+    if existing is not None and not replace:
+        raise FraguaError(
+            f"ya tenés la App {existing.slug} ({existing.html_url}). "
+            "Para crear otra: fragua app create --replace"
+        )
+    try:
+        with manifest_server(name or f"Fragua {secrets.token_hex(3)}", organization) as server:
+            typer.echo(f"Si el navegador no se abre solo, abrí esta dirección: {server.url}")
+            webbrowser.open(server.url)
+            typer.echo("Confirmá la creación en GitHub. Fragua espera hasta 15 minutos…")
+            code = server.wait(_WAIT_FOR_GITHUB)
+    except ValueError as exc:
+        raise FraguaError(str(exc)) from exc
+    with _http() as client:
+        credentials = exchange(client, code)
+    path = save_credentials(home.secrets, credentials)
+    typer.echo(f"App {credentials.slug} creada en la cuenta {credentials.owner}.")
+    typer.echo(f"Su clave privada quedó en {path}, solo para tu usuario.")
+    typer.echo(f"Instalala en los repos donde Fragua va a trabajar: {credentials.install_url}")
+    if existing is not None:
+        typer.echo(
+            f"La App anterior, {existing.slug}, sigue en GitHub. "
+            f"Si ya no la usás, borrala desde {existing.html_url}/advanced"
+        )
+
+
+@github_app.command("show")
+def app_show() -> None:
+    """Muestra tu GitHub App y comprueba que GitHub acepta su clave."""
+    credentials = load_credentials(default_home().secrets)
+    if credentials is None:
+        raise FraguaError("todavía no creaste tu App: fragua app create")
+    typer.echo(f"App {credentials.slug}, en la cuenta {credentials.owner}: {credentials.html_url}")
+    with _http() as client:
+        GitHubApp(client, credentials).check()
+    typer.echo("GitHub acepta su clave.")
+    typer.echo(f"Para instalarla en más repos: {credentials.install_url}")
 
 
 def _connected(entry: RepoEntry) -> tuple[Path, str]:
