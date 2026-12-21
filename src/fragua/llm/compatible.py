@@ -11,7 +11,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from fragua.config.models import Endpoint
-from fragua.llm.credentials import clean_key, rejected_key
+from fragua.llm.credentials import clean_key, no_funds, out_of_funds, rejected_key
 from fragua.llm.messages import (
     Message,
     ModelError,
@@ -317,6 +317,8 @@ class CompatibleProvider:
         # Gemini responde 400, y no 401, si la clave es incorrecta o venció.
         bad_key = response.status_code == 400 and "api key" in detail.lower()
         match 401 if bad_key else response.status_code:
+            case status if out_of_funds(status, detail):
+                reason = f"{no_funds(self.name)}{detail}"
             case 401 if self.endpoint.key_env:
                 reason = f"{rejected_key(self.name, self.endpoint.key_env, key)}{detail}"
             case 401:
@@ -343,6 +345,8 @@ class CompatibleProvider:
 def _wait(response: httpx.Response, attempt: int) -> float | None:
     """Segundos de espera antes de reintentar, o `None` si no tiene sentido."""
     if response.status_code not in _TEMPORARY or attempt == _RETRIES:
+        return None
+    if out_of_funds(response.status_code, _error_detail(response)):
         return None
     try:
         wait = float(response.headers["retry-after"])

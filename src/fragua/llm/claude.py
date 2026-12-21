@@ -12,7 +12,7 @@ from anthropic.types import (
     ToolResultBlockParam,
 )
 
-from fragua.llm.credentials import clean_key, rejected_key
+from fragua.llm.credentials import clean_key, no_funds, out_of_funds, rejected_key
 from fragua.llm.messages import (
     Message,
     ModelError,
@@ -98,6 +98,8 @@ def _explain(exc: anthropic.AnthropicError, client: anthropic.Anthropic) -> str:
             if key:
                 return rejected_key(NAME, variable, key)
             return "tu sesión de Anthropic no es válida o venció: ejecutá `ant auth login`"
+        case anthropic.APIStatusError() if out_of_funds(exc.status_code, exc.message):
+            return f"{no_funds(NAME)}: {exc.message}"
         case anthropic.PermissionDeniedError():
             return f"la credencial no tiene permiso para usar este modelo: {exc.message}"
         case anthropic.NotFoundError():

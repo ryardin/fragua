@@ -7,6 +7,7 @@
 - La explicación del agente sale en el idioma del issue.
 - Menos avisos falsos de texto sospechoso en el código, como `print(secrets.token_hex())`.
 - **Perfiles de lenguaje:** todo lo que depende del lenguaje de un repo está en un perfil por lenguaje (Python y Node). Sumar uno no exige tocar el resto.
+- **Cuenta sin saldo:** si el proveedor rechaza el pedido por falta de crédito o de cuota, Fragua lo dice en palabras simples y no reintenta en vano.
 - **La medición usa [fragua-tienda](https://github.com/ryardin/fragua-tienda),** un repo público con tests propios; la copia local anterior sigue con `--example local`.
 
 ## 0.1.0
