@@ -2,16 +2,16 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** versión 0.1, la primera. Conectás un repo, elegís un issue y recibís una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos.
+**Estado:** versión 0.2. Conectás un repo, elegís un issue y recibís una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos.
 
-Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-resuelve-un-modelo), por unos 0,05 USD cada uno. Son chicos, de un solo archivo: en tu repo puede resolver menos y costar más.
+Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-resuelve-un-modelo), por unos 0,05 USD cada uno, y en los 20 agregó tests que fallan sin el arreglo. Son chicos, de un solo archivo: en tu repo puede resolver menos y costar más.
 
 ## Primeros pasos
 
 Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/) (`python -m pip install --user uv`; si no queda en el PATH, usar `python -m uv`).
 
 ```sh
-uv tool install git+https://github.com/ryardin/fragua@v0.1.0
+uv tool install git+https://github.com/ryardin/fragua@v0.2.0
 fragua init                  # crea tu configuración
 fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura

@@ -1,6 +1,6 @@
 [project]
 name = "fragua"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fragua: agentes de IA con gobierno determinista"
 requires-python = ">=3.13"
 license = "Apache-2.0"
