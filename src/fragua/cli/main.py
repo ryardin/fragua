@@ -34,9 +34,8 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
-from fragua.config.models import RepoEntry, Stack
+from fragua.config.models import RepoEntry
 from fragua.connect import RepoSource, discard, prepare, register, update_source
-from fragua.detect import Detection
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
@@ -76,6 +75,7 @@ from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
 from fragua.proposals import Proposal, printable, render, save
 from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
+from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.workspace import open_workspace
 
 _OWN_COMMAND = re.compile(r"(?:^|\s)fragua(?:\.exe)?\s+[a-z]")
@@ -196,7 +196,7 @@ def doctor() -> None:
         typer.echo(f"FALTA Docker: {exc}")
         raise typer.Exit(1) from exc
     typer.echo("OK    Docker")
-    image = ensure_image(Stack.PYTHON, _announce_build)
+    image = ensure_image(RUNTIME, _announce_build)
     with open_sandbox(image) as sandbox:
         result = sandbox.run("ls /sys/class/net", 30)
     if result.exit_code != 0 or result.output.split() != ["lo"]:
@@ -206,14 +206,16 @@ def doctor() -> None:
 
 
 def _choose(
-    detections: tuple[Detection, ...], stack: Stack | None, command: str | None, yes: bool
-) -> tuple[Stack, str]:
+    detections: tuple[Detection, ...], stack: str | None, command: str | None, yes: bool
+) -> tuple[str, str]:
     """Combina lo detectado con lo que pidió el usuario; pregunta solo lo que falta."""
-    matching = [d for d in detections if stack is None or d.stack is stack]
+    if stack is not None:
+        stack = profile(stack.lower()).name
+    matching = [d for d in detections if stack is None or d.stack == stack]
     if stack is None:
         if not matching:
             raise FraguaError(
-                "no se reconoció el stack: por ahora Fragua trabaja con Python y Node. "
+                f"no se reconoció el stack. Hay perfiles para: {', '.join(PROFILES)}. "
                 "Si es uno de ellos, indicalo con --stack"
             )
         if len(matching) > 1:
@@ -247,7 +249,9 @@ def _choose(
 @app.command("connect")
 def connect_repo(
     repo: Annotated[str, typer.Argument(help="owner/repo, o su dirección en GitHub")],
-    stack: Annotated[Stack | None, typer.Option(help="Si no se detecta bien")] = None,
+    stack: Annotated[
+        str | None, typer.Option(help=f"Si no se detecta bien: {', '.join(PROFILES)}")
+    ] = None,
     test_command: Annotated[str | None, typer.Option(help="Comando para correr los tests")] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Aceptar lo detectado sin preguntar")] = False,
 ) -> None:
@@ -282,9 +286,9 @@ def _connected(entry: RepoEntry) -> tuple[Path, str]:
     return source, entry.test_command
 
 
-def _prepare_docker(*stacks: Stack) -> None:
+def _prepare_docker(*stacks: str) -> None:
     check_docker()
-    for stack in {Stack.PYTHON, *stacks}:
+    for stack in {RUNTIME, *stacks}:
         ensure_image(stack, _announce_build)
 
 

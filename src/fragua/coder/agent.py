@@ -9,13 +9,13 @@ from typing import Final
 from fragua.coder.tools import Toolbox, tail
 from fragua.coder.verify import Verification, Verify
 from fragua.config.models import CoderPolicy
-from fragua.detect import has_tests
 from fragua.errors import FraguaError
 from fragua.llm.messages import Message, ToolResults, UserMessage
 from fragua.llm.router import ModelRouter
 from fragua.llm.untrusted import Untrusted
 from fragua.obs.trace import RunContext
 from fragua.sandbox import CommandResult
+from fragua.stacks import has_tests
 
 SYSTEM: Final = """\
 Sos un programador que resuelve un pedido en un repositorio existente. Trabajás solo: nadie puede \

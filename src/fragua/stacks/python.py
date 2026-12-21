@@ -1,22 +1,20 @@
-"""Decide cómo instalar las dependencias de un repo sin ejecutar código suyo ni de terceros."""
+"""Perfil de Python: pytest o unittest; pip, uv o Poetry."""
 
 import configparser
-import json
 import re
 import shlex
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 from typing import Final, cast
 
-from fragua.config.models import Stack
-from fragua.detect import RepoFiles
 from fragua.errors import FraguaError
+from fragua.stacks.base import Detection, InstallPlan, Profile, RepoFiles
 
-REGISTRIES: Final = {
-    Stack.PYTHON: ("pypi.org:443", "files.pythonhosted.org:443"),
-    Stack.NODE: ("registry.npmjs.org:443", "registry.yarnpkg.com:443"),
-}
+NAME: Final = "python"
+COMPILE_ONLY: Final = "python -m compileall -q ."
+"""Para un repo sin tests: al menos comprueba que el código compile."""
+_MANIFESTS: Final = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
+_RUNNERS: Final = (("uv.lock", "uv run "), ("poetry.lock", "poetry run "))
 _TEST_GROUPS: Final = ("dev", "develop", "test", "tests", "testing")
 _REQUIREMENTS: Final = re.compile(
     r"(requirements/)?(requirements|base|main|(requirements[-_.])?(dev|tests?|testing)"
@@ -31,14 +29,24 @@ _LOCAL: Final = (
 )
 
 
-@dataclass(frozen=True)
-class InstallPlan:
-    manifests: tuple[str, ...]
-    """Lo único del repo que entra al sandbox mientras hay red."""
-    online: tuple[str, ...]
-    """Descargan paquetes ya construidos, con los scripts de instalación deshabilitados."""
-    offline: tuple[str, ...]
-    """Corren sin red, ya con el código: acá sí puede ejecutarse código del repo."""
+def _detect(files: RepoFiles, paths: frozenset[str]) -> Detection:
+    prefix = next((command for lock, command in _RUNNERS if lock in paths), "")
+    evidence = next((path for path in ("pytest.ini", "conftest.py") if path in paths), None)
+    if evidence is None and "tests/conftest.py" in paths:
+        evidence = "tests/conftest.py"
+    if evidence is None:
+        candidates = [path for path in (*_MANIFESTS, "tox.ini") if path in paths]
+        candidates += sorted(
+            path for path in paths if re.fullmatch(r"(requirements/)?[\w.-]*\.(txt|in)", path)
+        )
+        evidence = next((p for p in candidates if re.search(r"\bpytest\b", files.read(p))), None)
+    if evidence:
+        return Detection(NAME, f"{prefix}python -m pytest", f"pytest en {evidence}")
+    if any(re.fullmatch(r"(tests?/)?(.*/)?test_\w+\.py", path) for path in paths):
+        return Detection(NAME, f"{prefix}python -m unittest", "archivos test_*.py")
+    return Detection(
+        NAME, COMPILE_ONLY, "no se encontraron tests: solo comprueba que el código compile"
+    )
 
 
 def _table(value: object) -> Mapping[str, object]:
@@ -131,7 +139,7 @@ def _declared(files: RepoFiles, paths: frozenset[str], pyproject: Mapping[str, o
     return shlex.join(arguments)
 
 
-def _python(files: RepoFiles, paths: frozenset[str], test_command: str) -> InstallPlan:
+def _install(files: RepoFiles, paths: frozenset[str], test_command: str) -> InstallPlan:
     pyproject = _pyproject(files, "pyproject.toml") if "pyproject.toml" in paths else _table(None)
     manifests = {
         path
@@ -173,43 +181,22 @@ def _python(files: RepoFiles, paths: frozenset[str], test_command: str) -> Insta
     return InstallPlan(tuple(sorted(manifests)), tuple(online), tuple(offline))
 
 
-def _node(files: RepoFiles, paths: frozenset[str]) -> InstallPlan:
-    names = {
-        *("package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"),
-        *("pnpm-workspace.yaml", "yarn.lock", ".npmrc", ".yarnrc.yml"),
-    }
-    manifests = {
-        path
-        for path in paths
-        if path.split("/")[-1] in names and "node_modules" not in path.split("/")
-    }
-    if "pnpm-lock.yaml" in paths:
-        install = (
-            "pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile "
-            "--store-dir /deps/pnpm"
-        )
-    elif "yarn.lock" in paths:
-        manager = _table(json.loads(files.read("package.json"))).get("packageManager")
-        modern = isinstance(manager, str) and not manager.startswith("yarn@1.")
-        if not modern and ".yarnrc.yml" in paths:
-            raise FraguaError(
-                "falta `packageManager` en package.json: indica qué versión de Yarn usar"
-            )
-        install = (
-            "YARN_ENABLE_SCRIPTS=false YARN_IGNORE_PATH=1 yarn install --immutable"
-            if modern
-            else "yarn install --frozen-lockfile --ignore-scripts --non-interactive"
-        )
-    elif "package-lock.json" in paths or "npm-shrinkwrap.json" in paths:
-        install = "npm ci --ignore-scripts --no-audit --no-fund"
-    else:
-        install = "npm install --ignore-scripts --no-audit --no-fund --no-package-lock"
-    cleanup = "rm -rf /deps/pnpm /tmp/.npm /tmp/.cache"
-    return InstallPlan(tuple(sorted(manifests)), (install, cleanup), ())
-
-
-def plan_install(stack: Stack, files: RepoFiles, test_command: str) -> InstallPlan:
-    paths = files.paths()
-    if stack is Stack.NODE:
-        return _node(files, paths)
-    return _python(files, paths, test_command)
+PROFILE: Final = Profile(
+    name=NAME,
+    recognizes=lambda paths: any(manifest in paths for manifest in _MANIFESTS),
+    detect=_detect,
+    install=_install,
+    registries=("pypi.org:443", "files.pythonhosted.org:443"),
+    code=re.compile(r"\.py$"),
+    tests=re.compile(r"(^|/)tests?/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$"),
+    failures=(
+        re.compile(r"^(?:FAILED|ERROR) (?!\()(.+?)(?: - .*)?$", re.MULTILINE),  # pytest
+        re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE),  # unittest
+        re.compile(r"^\*\*\* Error compiling '(.+?)'", re.MULTILINE),  # compileall
+    ),
+    # Lo que dice `python -m algo` si no está; un import que falla en los tests se ve distinto.
+    missing_tool=re.compile(r"\S*python[\d.]*: No module named \S+"),
+    proxy_environment={"UV_OFFLINE": "0"},
+    # Sin `.git`, las herramientas que calculan la versión necesitan una.
+    offline_environment={"SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"},
+)

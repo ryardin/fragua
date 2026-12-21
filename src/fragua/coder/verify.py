@@ -5,25 +5,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal
 
+from fragua import stacks
 from fragua.sandbox import CommandResult
 
-# Una falla por línea, sin duraciones ni detalles que cambian entre corridas.
-_FAILURES: Final = (
-    re.compile(r"^(?:FAILED|ERROR) (?!\()(.+?)(?: - .*)?$", re.MULTILINE),  # pytest
-    re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE),  # unittest
-    re.compile(r"^\s*✖ (.+?) \([\d.]+ms\)$", re.MULTILINE),  # node --test
-    re.compile(r"^\s*not ok \d+ -? ?(.+)$", re.MULTILINE),  # TAP
-    re.compile(r"^\s+● (.+)$", re.MULTILINE),  # jest
-    re.compile(r"^\s*FAIL\s+(.+)$", re.MULTILINE),  # vitest
-    re.compile(r"^\s+\d+\) (.+)$", re.MULTILINE),  # mocha
-    re.compile(r"^\*\*\* Error compiling '(.+?)'", re.MULTILINE),  # python -m compileall
-)
 _COLOR: Final = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def failures(output: str) -> frozenset[str]:
-    text = _COLOR.sub("", output)
-    return frozenset(item.strip() for pattern in _FAILURES for item in pattern.findall(text))
+    """Una falla por test, sin duraciones ni detalles que cambian entre corridas."""
+    return stacks.failures(_COLOR.sub("", output))
 
 
 @dataclass(frozen=True)

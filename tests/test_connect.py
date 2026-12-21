@@ -9,9 +9,8 @@ from typer.testing import CliRunner
 
 from fragua.cli import main as cli
 from fragua.config.loader import load_pinned
-from fragua.config.models import Mode, Stack
+from fragua.config.models import Mode
 from fragua.connect import RepoSource, prepare, register
-from fragua.detect import Detection, detect, has_tests
 from fragua.errors import FraguaError
 from fragua.github import (
     GitHubError,
@@ -24,6 +23,7 @@ from fragua.github import (
 from fragua.gitio import git
 from fragua.home import Home
 from fragua.scaffold import create_config
+from fragua.stacks import Detection, detect, has_tests
 from tests.conftest import commit_all, init_repo
 from tests.helpers import replace_in
 
@@ -80,7 +80,7 @@ def test_connected_repo_lives_in_the_user_folder(
     ready: Home, remote: Path, source: RepoSource
 ) -> None:
     candidate = prepare("org/tienda", ready, FakeGitHub(make_info()), source)
-    entry = register(ready, candidate.info, Stack.PYTHON, "python -m pytest")
+    entry = register(ready, candidate.info, "python", "python -m pytest")
     assert candidate.path == ready.root / "repos" / "org__tienda" / "source.git"
     head = git(remote, "rev-parse", "HEAD")
     assert git(candidate.path, "rev-parse", "HEAD") == head
@@ -98,18 +98,18 @@ def test_reconnecting_updates_the_copy_and_keeps_user_settings(
     ready: Home, remote: Path, source: RepoSource
 ) -> None:
     github = FakeGitHub(make_info())
-    register(ready, prepare("org/tienda", ready, github, source).info, Stack.PYTHON, "viejo")
+    register(ready, prepare("org/tienda", ready, github, source).info, "python", "viejo")
     repos = ready.config / "repos.yaml"
     with repos.open("a", encoding="utf-8") as handle:
         handle.write("    daily_budget_usd: 7 # mi límite\n")
     with pytest.raises(FraguaError, match="sin commitear"):
-        register(ready, make_info(), Stack.PYTHON, "nuevo")
+        register(ready, make_info(), "python", "nuevo")
     commit_all(ready.config)
 
     (remote / "nuevo.txt").write_text("x", encoding="utf-8")
     head = commit_all(remote)
     candidate = prepare("org/tienda", ready, github, source)
-    entry = register(ready, candidate.info, Stack.PYTHON, "nuevo")
+    entry = register(ready, candidate.info, "python", "nuevo")
     assert git(candidate.path, "rev-parse", "HEAD").strip() == head
     assert [path.name for path in candidate.path.parent.iterdir()] == ["source.git"]
     assert (entry.test_command, entry.daily_budget_usd) == ("nuevo", 7)
@@ -118,20 +118,20 @@ def test_reconnecting_updates_the_copy_and_keeps_user_settings(
 
 
 def test_second_repo_is_added_and_comments_survive(ready: Home) -> None:
-    register(ready, make_info(), Stack.PYTHON, "a")
+    register(ready, make_info(), "python", "a")
     other = make_info().model_copy(update={"full_name": "org/otro"})
-    register(ready, other, Stack.NODE, "npm test")
+    register(ready, other, "node", "npm test")
     config = load_pinned(ready.config).config
     assert [repo.name for repo in config.repos.repos] == ["Org/Tienda", "org/otro"]
     assert "solo-propuestas" in (ready.config / "repos.yaml").read_text("utf-8")
     before = git(ready.config, "rev-parse", "HEAD")
-    register(ready, other, Stack.NODE, "npm test")
+    register(ready, other, "node", "npm test")
     assert git(ready.config, "rev-parse", "HEAD") == before
 
 
 def test_register_only_saves_its_own_file(ready: Home) -> None:
     replace_in(ready.config / "modes.yaml", "drill_max_age_days: 31", "drill_max_age_days: 15")
-    register(ready, make_info(), Stack.PYTHON, "a")
+    register(ready, make_info(), "python", "a")
     assert load_pinned(ready.config).config.modes.drill_max_age_days == 31
     assert "modes.yaml" in git(ready.config, "status", "--porcelain")
 
@@ -139,7 +139,7 @@ def test_register_only_saves_its_own_file(ready: Home) -> None:
 def test_failed_registration_restores_the_file(ready: Home) -> None:
     before = (ready.config / "repos.yaml").read_bytes()
     with pytest.raises(FraguaError):
-        register(ready, make_info(), Stack.PYTHON, "")
+        register(ready, make_info(), "python", "")
     assert (ready.config / "repos.yaml").read_bytes() == before
 
 
@@ -170,34 +170,34 @@ EMPTY_NODE = json.dumps({"scripts": {"test": 'echo "Error: no test specified" &&
 @pytest.mark.parametrize(
     ("files", "expected"),
     [
-        ({"pyproject.toml": '"pytest>=8"'}, (Stack.PYTHON, "python -m pytest")),
+        ({"pyproject.toml": '"pytest>=8"'}, ("python", "python -m pytest")),
         (
             {"pyproject.toml": "", "uv.lock": "", "tests/conftest.py": ""},
-            (Stack.PYTHON, "uv run python -m pytest"),
+            ("python", "uv run python -m pytest"),
         ),
         (
             {"setup.py": "", "poetry.lock": "", "pytest.ini": ""},
-            (Stack.PYTHON, "poetry run python -m pytest"),
+            ("python", "poetry run python -m pytest"),
         ),
         (
             {"setup.py": "", "requirements/dev.txt": "pytest==8.0"},
-            (Stack.PYTHON, "python -m pytest"),
+            ("python", "python -m pytest"),
         ),
-        ({"setup.py": "", "tests/test_a.py": ""}, (Stack.PYTHON, "python -m unittest")),
-        ({"setup.py": ""}, (Stack.PYTHON, "python -m compileall -q .")),
-        ({"package.json": NODE}, (Stack.NODE, "npm test")),
-        ({"package.json": NODE, "pnpm-lock.yaml": ""}, (Stack.NODE, "pnpm test")),
-        ({"package.json": NODE, "yarn.lock": ""}, (Stack.NODE, "yarn test")),
-        ({"package.json": EMPTY_NODE}, (Stack.NODE, None)),
-        ({"package.json": "{"}, (Stack.NODE, None)),
-        ({"package.json": "[]"}, (Stack.NODE, None)),
+        ({"setup.py": "", "tests/test_a.py": ""}, ("python", "python -m unittest")),
+        ({"setup.py": ""}, ("python", "python -m compileall -q .")),
+        ({"package.json": NODE}, ("node", "npm test")),
+        ({"package.json": NODE, "pnpm-lock.yaml": ""}, ("node", "pnpm test")),
+        ({"package.json": NODE, "yarn.lock": ""}, ("node", "yarn test")),
+        ({"package.json": EMPTY_NODE}, ("node", None)),
+        ({"package.json": "{"}, ("node", None)),
+        ({"package.json": "[]"}, ("node", None)),
         (
             {"package.json": NODE, "scripts/verify.sh": ""},
-            (Stack.NODE, "bash scripts/verify.sh"),
+            ("node", "bash scripts/verify.sh"),
         ),
     ],
 )
-def test_detection(files: dict[str, str], expected: tuple[Stack, str | None]) -> None:
+def test_detection(files: dict[str, str], expected: tuple[str, str | None]) -> None:
     (found,) = detect(MemoryFiles(files))
     assert (found.stack, found.test_command) == expected
     assert found.reason
@@ -225,7 +225,7 @@ def test_repo_with_or_without_tests(paths: list[str], expected: bool) -> None:
 def test_detection_of_none_or_both_stacks() -> None:
     assert detect(MemoryFiles({"main.go": "", "sub/package.json": NODE})) == ()
     both = detect(MemoryFiles({"pyproject.toml": "", "package.json": NODE}))
-    assert [found.stack for found in both] == [Stack.PYTHON, Stack.NODE]
+    assert [found.stack for found in both] == ["python", "node"]
 
 
 type Run = Callable[..., tuple[int, str]]
@@ -262,7 +262,7 @@ def test_user_confirms_or_corrects_the_command(run: Run, ready: Home) -> None:
     assert code != 0
     assert "--test-command" in output
     assert run("--stack", "node", "--test-command", "npm t")[0] == 0
-    assert load_pinned(ready.config).config.repo("org/tienda").stack is Stack.NODE
+    assert load_pinned(ready.config).config.repo("org/tienda").stack == "node"
 
 
 @pytest.mark.parametrize("given", ["answer", "option"])

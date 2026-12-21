@@ -4,12 +4,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from fragua import stacks
 from fragua.coder.agent import Coder, NewTests, Outcome, Status, Task
 from fragua.coder.draft import Draft
 from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
-from fragua.config.models import Stack, ToolName
-from fragua.detect import TEST_PATH, has_tests
+from fragua.config.models import ToolName
 from fragua.errors import FraguaError
 from fragua.obs.trace import RunContext
 from fragua.sandbox import CommandResult, Limits, cannot_launch
@@ -18,7 +18,7 @@ from fragua.workspace import open_workspace
 
 @dataclass(frozen=True)
 class Project:
-    stack: Stack
+    stack: str
     source: Path
     """Copia del repo que guarda Fragua."""
     commit: str
@@ -60,7 +60,7 @@ def propose(
             # Ninguna propuesta podría pasar la verificación: no tiene sentido gastar en el modelo.
             raise FraguaError(cannot_launch(task.test_command, reason, run.repo or "owner/repo"))
         draft = Draft(project.source, project.commit)
-        if not has_tests(draft.paths()):
+        if not stacks.has_tests(draft.paths()):
             run.emit("repo_without_tests", {"command": task.test_command})
         toolbox = Toolbox(Workbench(draft, sandbox), tools)
 
@@ -76,7 +76,7 @@ def propose(
     if outcome.status is not Status.SOLVED:
         return outcome
     written, _ = draft.changes(draft.base)
-    changed = tuple(path for path in written if TEST_PATH.search(path))
+    changed = tuple(path for path in written if stacks.is_test(path))
     if not changed:
         result = NewTests.NONE
     else:
