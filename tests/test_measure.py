@@ -288,7 +288,7 @@ def run_measure(home: Home, monkeypatch: pytest.MonkeyPatch) -> Measure:
 def test_measurement_from_start_to_finish(image: str, run_measure: Measure, home: Home) -> None:
     discount = edit("return precio - porcentaje", "return precio - precio * porcentaje / 100")
     quota = ModelInterrupted("se alcanzó el límite de uso")
-    options = ("--max-usd", "5", "--cases", "4")
+    options = ("--max-usd", "5", "--cases", "4", "--example", "local")
     code, output = run_measure(
         ScriptedProvider(
             [
@@ -348,6 +348,9 @@ def test_nothing_is_spent_without_a_limit(
     monkeypatch.setattr(cli, "check_docker", docker)
     provider = ScriptedProvider([])
     assert "--max-usd" in run_measure(provider)[1]
+    # Sin `--dataset`, la tienda de GitHub: el dataset se arma sin bajar nada.
+    assert (home.github_example_dataset / "golden_set" / "ryardin__fragua-tienda").is_dir()
+    assert not home.example_dataset.exists()
     routing = home.config / "routing_rules.yaml"
     for old, new in (
         ("input_usd_per_mtok: 4\n", "input_usd_per_mtok: 0\n"),

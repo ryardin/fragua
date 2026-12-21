@@ -5,6 +5,7 @@ intake_set/<id>/case.yaml
 seeded_bugs/<stack>/<id>/{case.yaml, change.diff}
 """
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,8 @@ GOLDEN_MIN: Final = 20
 GOLDEN_MAX: Final = 30
 
 NonEmpty = Annotated[str, Field(min_length=1)]
+# Un repo público de GitHub; cualquier otra dirección se toma como una carpeta.
+_GITHUB: Final = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 Command = Annotated[tuple[NonEmpty, ...], Field(min_length=1)]
 
 
@@ -35,7 +38,7 @@ class GoldenSpec(StrictModel):
     title: NonEmpty
     body: str
     source: NonEmpty
-    """Clon local del repo: ruta absoluta, o relativa a la raíz del dataset."""
+    """`https://github.com/dueño/repo`, o un clon local: ruta absoluta o relativa al dataset."""
     base_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
     stack: StackName = RUNTIME
     verify: Command = ("bash", "scripts/verify.sh")
@@ -84,7 +87,8 @@ class SeededBugSpec(StrictModel):
 class GoldenCase:
     id: str
     spec: GoldenSpec
-    source: Path
+    source: Path | str
+    """Carpeta del clon, o dirección del repo en GitHub."""
     reference_diff: str
     acceptance_dir: Path
 
@@ -155,7 +159,7 @@ def _golden(root: Path, folder: Path) -> GoldenCase:
     return GoldenCase(
         id=f"{spec.repo}/{folder.name}",
         spec=spec,
-        source=(root / spec.source).resolve(),
+        source=spec.source if _GITHUB.fullmatch(spec.source) else (root / spec.source).resolve(),
         reference_diff=_read(folder / "reference.diff"),
         acceptance_dir=acceptance,
     )

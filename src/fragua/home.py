@@ -33,6 +33,10 @@ class Home:
     def example_dataset(self) -> Path:
         return self.root / "example-dataset"
 
+    @property
+    def github_example_dataset(self) -> Path:
+        return self.root / "example-dataset-github"
+
     def source_of(self, repo: str) -> Path:
         """Copia del repo conectado. GitHub no distingue mayúsculas en `owner/repo`."""
         return self.root / "repos" / repo.lower().replace("/", "__") / "source.git"

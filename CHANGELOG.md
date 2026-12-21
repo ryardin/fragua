@@ -6,6 +6,8 @@
 - **Tests que prueban el arreglo:** si el agente agrega o cambia tests, Fragua los corre sobre el código original y avisa si pasan igual.
 - La explicación del agente sale en el idioma del issue.
 - Menos avisos falsos de texto sospechoso en el código, como `print(secrets.token_hex())`.
+- **Perfiles de lenguaje:** todo lo que depende del lenguaje de un repo está en un perfil por lenguaje (Python y Node). Sumar uno no exige tocar el resto.
+- **La medición usa [fragua-tienda](https://github.com/ryardin/fragua-tienda),** un repo público con tests propios; la copia local anterior sigue con `--example local`.
 
 ## 0.1.0
 

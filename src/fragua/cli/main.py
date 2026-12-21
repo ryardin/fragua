@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
 from typing import Annotated
@@ -678,10 +679,21 @@ def summary(*, config_repo: ConfigRepo, config_ref: ConfigRef = None, state_dir:
         typer.echo(f"AVISO: {notice}")
 
 
+class Example(StrEnum):
+    GITHUB = "github"
+    LOCAL = "local"
+
+
+_EXAMPLE_HELP = "`github`: la tienda de ejemplo en GitHub, con tests; `local`: sin repos externos"
+
+
 @evals_app.command("example")
-def evals_example(target: Annotated[Path, typer.Argument(help="Carpeta nueva")]) -> None:
+def evals_example(
+    target: Annotated[Path, typer.Argument(help="Carpeta nueva")],
+    example: Annotated[Example, typer.Option(help=_EXAMPLE_HELP)] = Example.GITHUB,
+) -> None:
     """Crea un dataset de ejemplo completo, para probar sin usar repos propios."""
-    create_example_dataset(target)
+    create_example_dataset(target, online=example is Example.GITHUB)
     typer.echo(f"Dataset de ejemplo creado en {target}.")
 
 
@@ -702,6 +714,7 @@ def evals_measure(
         Path | None,
         typer.Option(envvar="FRAGUA_EVALS_DIR", help="Sin él, los 20 issues de ejemplo"),
     ] = None,
+    example: Annotated[Example, typer.Option(help=_EXAMPLE_HELP)] = Example.GITHUB,
     cases: Annotated[int | None, typer.Option(min=1, help="Solo los primeros N issues")] = None,
     repeat: Annotated[int, typer.Option(min=1, help="Veces que se intenta cada issue")] = 1,
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
@@ -717,9 +730,11 @@ def evals_measure(
     switch = _switch(State(state_dir), config_repo, live_branch, remote)
     switch.ensure_inactive()
     if dataset is None:
-        dataset = default_home().example_dataset
+        online = example is Example.GITHUB
+        home = default_home()
+        dataset = home.github_example_dataset if online else home.example_dataset
         if not dataset.exists():
-            create_example_dataset(dataset)
+            create_example_dataset(dataset, online=online)
     chosen = load_dataset(dataset).golden[:cases]
     if not chosen:
         raise FraguaError(f"{dataset} no tiene issues en golden_set")
