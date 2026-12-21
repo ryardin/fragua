@@ -86,8 +86,14 @@ def run_drill(
 
 def overdue_notice(last_success: datetime | None, now: datetime, max_age_days: int) -> str | None:
     if last_success is None:
-        return "Simulacro del kill switch pendiente: nunca se hizo con éxito."
+        return (
+            "Simulacro del kill switch pendiente: nunca se hizo con éxito. "
+            "Hacelo con `fragua mode drill`."
+        )
     if now - last_success > timedelta(days=max_age_days):
         days = (now - last_success).days
-        return f"Simulacro del kill switch vencido: el último exitoso fue hace {days} días."
+        return (
+            f"Simulacro del kill switch vencido: el último exitoso fue hace {days} días. "
+            "Hacelo con `fragua mode drill`."
+        )
     return None

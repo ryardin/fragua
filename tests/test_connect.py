@@ -265,6 +265,16 @@ def test_user_confirms_or_corrects_the_command(run: Run, ready: Home) -> None:
     assert load_pinned(ready.config).config.repo("org/tienda").stack == "node"
 
 
+@pytest.mark.parametrize("answer", ["y", "Sí", "NO", "ok"])
+def test_a_confirmation_is_not_the_test_command(run: Run, ready: Home, answer: str) -> None:
+    code, output = run(answer=f"{answer}\n")
+    assert code != 0
+    assert "no es un comando de tests" in output
+    assert "Enter para usarlo" in output
+    assert load_pinned(ready.config).config.repos.repos == ()
+    assert run("--test-command", "make yes")[0] == 0
+
+
 @pytest.mark.parametrize("given", ["answer", "option"])
 def test_a_fragua_command_is_not_the_test_command(run: Run, ready: Home, given: str) -> None:
     pasted = "python -m uv run --frozen fragua test org/tienda"
