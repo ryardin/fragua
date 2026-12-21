@@ -454,6 +454,24 @@ def test_provider_errors_are_explained_without_charge(status: int, expected: str
         provider.count_tokens(request())
 
 
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (400, "Your credit balance is too low to access the Anthropic API."),
+        (402, "Payment required"),
+    ],
+)
+def test_an_account_without_funds_is_explained(status: int, message: str) -> None:
+    error = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    provider = client(lambda _: httpx2.Response(status, json=error))
+    expected = r"tu cuenta de `anthropic` no tiene saldo.*no es un límite de Fragua"
+    with pytest.raises(ModelInterrupted, match=expected) as caught:
+        provider.complete(request())
+    assert message in str(caught.value)
+    with pytest.raises(ModelError, match=expected):
+        provider.count_tokens(request())
+
+
 def test_connection_failure_is_explained() -> None:
     def fail(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("x", request=request)
@@ -655,6 +673,30 @@ def test_rate_limit_is_waited_out(gemini_key: None) -> None:
             False,
         ),
         (httpx.Response(403, json={"error": "país"}), "no te permite usar.*país", False),
+        (
+            # OpenAI responde 429, como un límite pasajero: esperar no sirve.
+            httpx.Response(
+                429,
+                json={"error": {"message": "You exceeded your current quota", "code": "x"}},
+            ),
+            r"tu cuenta de `gemini` no tiene saldo.*Fragua: You exceeded",
+            False,
+        ),
+        (
+            httpx.Response(400, json={"error": {"message": "Insufficient Balance"}}),
+            r"no tiene saldo.*Insufficient Balance",
+            False,
+        ),
+        (
+            httpx.Response(402, json={"error": {"message": "Insufficient credits"}}),
+            r"no tiene saldo.*Insufficient credits",
+            False,
+        ),
+        (
+            httpx.Response(403, json=[{"error": {"message": "Billing not enabled"}}]),
+            r"no tiene saldo.*Billing not enabled",
+            False,
+        ),
         (httpx.Response(404, json={"error": "no está"}), "no encontró.*no está", False),
         (httpx.Response(302, headers={"location": "https://otro.com"}), "error 302", False),
         (httpx.ConnectError("x"), "no hay conexión", False),
