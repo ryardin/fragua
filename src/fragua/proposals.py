@@ -1,16 +1,32 @@
-"""Informe de una propuesta y su guardado en la carpeta del usuario."""
+"""Informe de una propuesta, su guardado en la carpeta del usuario y el listado de las guardadas."""
 
 import re
+import tempfile
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from pathlib import Path
+from typing import Final
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from fragua.coder.agent import Attempt, NewTests, Outcome, Status
 from fragua.coder.verify import Verification, failures
 from fragua.github import Issue
+from fragua.gitio import GitError, git, git_bytes
 from fragua.obs.redact import redact_text
 
 _LOG_LINES = 40
+_TITLES: Final = {
+    Status.SOLVED: "Propuesta lista para revisar",
+    Status.NO_CHANGES: "El Coder no propuso cambios",
+    Status.EXHAUSTED: "El Coder no lo logró",
+    Status.INTERRUPTED: "La corrida se interrumpió",
+}
+_RECORD: Final = "propuesta.json"
+_REPORT: Final = "informe.md"
+_DIFF: Final = "cambio.diff"
 
 
 @dataclass(frozen=True)
@@ -74,12 +90,7 @@ def _attempt(number: int, attempt: Attempt) -> str:
 
 def render(proposal: Proposal) -> str:
     outcome = proposal.outcome
-    title = {
-        Status.SOLVED: "Propuesta lista para revisar",
-        Status.NO_CHANGES: "El Coder no propuso cambios",
-        Status.EXHAUSTED: "El Coder no lo logró",
-        Status.INTERRUPTED: "La corrida se interrumpió",
-    }[outcome.status]
+    title = _TITLES[outcome.status]
     issue = proposal.issue
     parts = [
         f"# {title}",
@@ -106,13 +117,129 @@ def render(proposal: Proposal) -> str:
     return text + "\n"
 
 
-def save(root: Path, run_id: str, proposal: Proposal) -> SavedProposal:
+class Record(BaseModel):
+    """Datos de una propuesta guardada, para listarlas sin leer el informe."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    repo: str
+    issue: int
+    title: str
+    status: Status
+    commit: str
+    cost_usd: Decimal
+    created: datetime
+
+
+def save(root: Path, run_id: str, proposal: Proposal, created: datetime) -> SavedProposal:
     folder = root / proposal.repo.lower().replace("/", "__") / f"{proposal.issue.number}-{run_id}"
     folder.mkdir(parents=True)
-    report = folder / "informe.md"
+    report = folder / _REPORT
     report.write_text(render(proposal), encoding="utf-8", newline="\n")
+    record = Record(
+        repo=proposal.repo,
+        issue=proposal.issue.number,
+        title=proposal.issue.title,
+        status=proposal.outcome.status,
+        commit=proposal.commit,
+        cost_usd=proposal.cost_usd,
+        created=created,
+    )
+    (folder / _RECORD).write_text(record.model_dump_json(indent=2), encoding="utf-8")
     if not proposal.outcome.diff:
         return SavedProposal(report, None)
-    diff = folder / "cambio.diff"
+    diff = folder / _DIFF
     diff.write_text(proposal.outcome.diff, encoding="utf-8", newline="")
     return SavedProposal(report, diff)
+
+
+@dataclass(frozen=True)
+class Saved:
+    record: Record
+    folder: Path
+
+    @property
+    def diff(self) -> Path | None:
+        path = self.folder / _DIFF
+        return path if path.is_file() else None
+
+
+def saved_proposals(root: Path, repo: str | None = None) -> list[Saved]:
+    """Las propuestas guardadas, de la más nueva a la más vieja. Saltea las carpetas ilegibles."""
+    folders = [root / repo.lower().replace("/", "__")] if repo else sorted(root.glob("*"))
+    found = [
+        Saved(record, folder)
+        for parent in folders
+        if parent.is_dir()
+        for folder in sorted(parent.iterdir())
+        if (record := _read(folder)) is not None
+    ]
+    return sorted(found, key=lambda saved: saved.record.created, reverse=True)
+
+
+def _read(folder: Path) -> Record | None:
+    try:
+        return Record.model_validate_json((folder / _RECORD).read_bytes())
+    except FileNotFoundError:
+        return _from_report(folder)
+    except (OSError, ValidationError):
+        return None
+
+
+def _from_report(folder: Path) -> Record | None:
+    """Las propuestas guardadas antes de que existiera `propuesta.json` solo tienen el informe."""
+    try:
+        text = (folder / _REPORT).read_text(encoding="utf-8")
+        created = datetime.fromtimestamp((folder / _REPORT).stat().st_mtime, UTC)
+    except OSError:
+        return None
+    lines = text.splitlines()
+    status = next((s for s, title in _TITLES.items() if lines[:1] == [f"# {title}"]), None)
+    heading = re.fullmatch(r"(\S+/\S+)#(\d+): (.*)", lines[2]) if len(lines) > 2 else None
+    cost = re.search(r"^- Costo: (\S+) USD$", text, re.MULTILINE)
+    commit = re.search(r"^- Versión del código: (\S+)$", text, re.MULTILINE)
+    if status is None or heading is None or cost is None or commit is None:
+        return None
+    try:
+        cost_usd = Decimal(cost[1])
+    except InvalidOperation:
+        return None
+    repo, issue, title = heading.groups()
+    return Record(
+        repo=repo,
+        issue=int(issue),
+        title=title,
+        status=status,
+        commit=commit[1],
+        cost_usd=cost_usd,
+        created=created,
+    )
+
+
+class Applied(StrEnum):
+    APPLIED = "aplicada"
+    """El código ya tiene el cambio."""
+    PENDING = "pendiente"
+    """El cambio se puede aplicar sobre el código de hoy."""
+    STALE = "desactualizada"
+    """El código cambió y el cambio ya no se puede aplicar tal cual."""
+
+
+def applied(source: Path, commit: str, diff: str) -> Applied:
+    """Compara el cambio con una versión del código, sin tocar ninguna carpeta de trabajo."""
+    with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
+        env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+        git(source, "read-tree", commit, env=env)
+
+        def fits(*options: str) -> bool:
+            try:
+                git_bytes(
+                    source, "apply", "--cached", "--check", *options, env=env, stdin=diff.encode()
+                )
+            except GitError:
+                return False
+            return True
+
+        if fits("--reverse"):
+            return Applied.APPLIED
+        return Applied.PENDING if fits() else Applied.STALE
