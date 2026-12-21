@@ -7,10 +7,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from fragua import stacks
 from fragua.cli import main as cli
-from fragua.config.models import Stack
 from fragua.connect import register
-from fragua.dependencies import REGISTRIES, InstallPlan, plan_install
 from fragua.egress_proxy import Proxy, destination
 from fragua.errors import FraguaError
 from fragua.github import RepoInfo
@@ -18,6 +17,7 @@ from fragua.gitio import git
 from fragua.home import Home
 from fragua.sandbox import SandboxError, open_sandbox
 from fragua.scaffold import create_config
+from fragua.stacks import InstallPlan
 from fragua.workspace import InstallError, open_egress, open_workspace
 from tests.conftest import commit_all, init_repo
 from tests.helpers import replace_in
@@ -46,8 +46,9 @@ class Files:
         return self.files[path]
 
 
-def plan(stack: Stack, files: Mapping[str, str]) -> InstallPlan:
-    return plan_install(stack, Files(files), "python -m pytest")
+def plan(stack: str, files: Mapping[str, str]) -> InstallPlan:
+    repo = Files(files)
+    return stacks.profile(stack).install(repo, repo.paths(), "python -m pytest")
 
 
 def make_bare(tmp_path: Path, files: Mapping[str, str], target: Path | None = None) -> Path:
@@ -118,17 +119,17 @@ def test_proxy_only_reaches_allowed_destinations() -> None:
 
 def test_repo_code_is_never_part_of_the_download_step() -> None:
     code = {"setup.py": "", "conftest.py": "", "src/a.py": "", "scripts/x.sh": ""}
-    python = plan(Stack.PYTHON, {**code, "pyproject.toml": PYPROJECT, "requirements.txt": ""})
+    python = plan("python", {**code, "pyproject.toml": PYPROJECT, "requirements.txt": ""})
     assert python.manifests == ("pyproject.toml", "requirements.txt")
     node = {".pnpmfile.cjs": "", ".yarn/releases/yarn.cjs": "", "node_modules/a/package.json": "{}"}
-    assert plan(Stack.NODE, {**code, **node, "package.json": "{}"}).manifests == ("package.json",)
+    assert plan("node", {**code, **node, "package.json": "{}"}).manifests == ("package.json",)
 
 
 def test_uv_lock_includes_test_groups_and_workspace_members() -> None:
     root = "[dependency-groups]\ntests = []\ndocs = []\n[project.optional-dependencies]\ndev = []\n"
     member = '[build-system]\nrequires = ["flit_core<4"]\n'
     files = {"pyproject.toml": root, "uv.lock": "", "lib/pyproject.toml": member}
-    found = plan(Stack.PYTHON, {**files, "tests/malo/pyproject.toml": "a = 1\na = 2\n"})
+    found = plan("python", {**files, "tests/malo/pyproject.toml": "a = 1\na = 2\n"})
     download, sync = found.online[-1], found.offline[0]
     assert "--extra dev --group tests" in download
     assert "docs" not in download
@@ -139,7 +140,7 @@ def test_uv_lock_includes_test_groups_and_workspace_members() -> None:
 
 def test_fragua_tools_cannot_be_replaced_by_the_repo() -> None:
     for lock in ("uv.lock", "poetry.lock", "README.md"):
-        found = plan(Stack.PYTHON, {"pyproject.toml": PYPROJECT, lock: ""})
+        found = plan("python", {"pyproject.toml": PYPROJECT, lock: ""})
         for command in (*found.online, *found.offline):
             assert not command.startswith(("uv ", "poetry ")), command
 
@@ -153,7 +154,7 @@ def test_declared_dependencies_without_a_lockfile() -> None:
         "docs/requirements.txt": "",
         "requirements/tests.txt": "",
     }
-    install = plan(Stack.PYTHON, files).online[-1]
+    install = plan("python", files).online[-1]
     assert "-r pyproject.toml" not in install
     assert install.endswith(
         "--only-binary :all: --group test 'six>=1' mock "
@@ -163,14 +164,14 @@ def test_declared_dependencies_without_a_lockfile() -> None:
 
 def test_poetry_does_not_load_plugins() -> None:
     files = {"pyproject.toml": "[tool.poetry]\npackage-mode = false\n", "poetry.lock": ""}
-    found = plan(Stack.PYTHON, files)
+    found = plan("python", files)
     assert "--no-plugins install --no-root" in found.online[-1]
     assert not any("--editable" in command for command in found.offline)
 
 
 def test_values_from_the_repo_cannot_add_commands() -> None:
     evil = '[build-system]\nrequires = ["a; touch /tmp/x", "--index-url=http://malo"]\n'
-    commands = " ".join(plan(Stack.PYTHON, {"pyproject.toml": evil}).online)
+    commands = " ".join(plan("python", {"pyproject.toml": evil}).online)
     assert "'a; touch /tmp/x'" in commands
     assert "malo" not in commands
 
@@ -187,14 +188,14 @@ def test_values_from_the_repo_cannot_add_commands() -> None:
 )
 def test_node_installs_never_run_scripts(lockfile: str, manager: str, expected: str) -> None:
     files = {"package.json": json.dumps({"packageManager": manager}), lockfile: ""}
-    assert expected in plan(Stack.NODE, files).online[0]
+    assert expected in plan("node", files).online[0]
 
 
 def test_unusable_manifests_are_explained() -> None:
-    cases: list[tuple[Stack, dict[str, str], str]] = [
-        (Stack.PYTHON, {"pyproject.toml": "a = "}, r"pyproject\.toml"),
-        (Stack.PYTHON, {"setup.cfg": "a"}, r"setup\.cfg"),
-        (Stack.NODE, {"package.json": "{}", "yarn.lock": "", ".yarnrc.yml": ""}, "packageManager"),
+    cases: list[tuple[str, dict[str, str], str]] = [
+        ("python", {"pyproject.toml": "a = "}, r"pyproject\.toml"),
+        ("python", {"setup.cfg": "a"}, r"setup\.cfg"),
+        ("node", {"package.json": "{}", "yarn.lock": "", ".yarnrc.yml": ""}, "packageManager"),
     ]
     for stack, files, message in cases:
         with pytest.raises(FraguaError, match=message):
@@ -220,10 +221,10 @@ def test_download_step_only_reaches_the_registry(image: str) -> None:
     )
     command = f"/usr/local/bin/python - <<'E'\n{code}E"
     with (
-        open_egress(REGISTRIES[Stack.PYTHON], 300) as egress,
+        open_egress(stacks.profile("python").registries, 300) as egress,
         open_sandbox(image, network=egress.network) as sandbox,
     ):
-        result = sandbox.run(command, 90, egress.environment())
+        result = sandbox.run(command, 90, egress.environment(stacks.profile("python")))
         assert result.output.splitlines() == [
             "directo no llega",
             "nombre no llega",
@@ -234,7 +235,7 @@ def test_download_step_only_reaches_the_registry(image: str) -> None:
         with pytest.raises(SandboxError, match="aislado"):
             sandbox.disconnect("red-que-no-es")
         sandbox.disconnect(egress.network)
-        after = sandbox.run(command, 90, egress.environment()).output
+        after = sandbox.run(command, 90, egress.environment(stacks.profile("python"))).output
     assert "registro no llega" in after
 
 
@@ -247,7 +248,7 @@ def test_package_from_another_host_is_blocked_and_reported(image: str, tmp_path:
     blocked: list[str] = []
     with (
         pytest.raises(InstallError, match=r"Destinos bloqueados: example\.com:443"),
-        open_workspace(Stack.PYTHON, bare, "HEAD", "pytest", blocked.append),
+        open_workspace("python", bare, "HEAD", "pytest", blocked.append),
     ):
         pass
     assert blocked == ["example.com:443"]
@@ -267,7 +268,7 @@ def test_install_scripts_do_not_run(image: str, tmp_path: Path) -> None:
     bare = make_bare(
         tmp_path, {"package.json": json.dumps(root), "local/package.json": json.dumps(local)}
     )
-    with open_workspace(Stack.NODE, bare, "HEAD", "npm test", print) as sandbox:
+    with open_workspace("node", bare, "HEAD", "npm test", print) as sandbox:
         result = sandbox.run("node -p \"require('is-number')(5)\"; ls /deps", 60)
     assert result.output.split()[0] == "true"
     assert "raiz" not in result.output
@@ -278,7 +279,7 @@ def test_install_scripts_do_not_run(image: str, tmp_path: Path) -> None:
 def connected(home: Home, tmp_path: Path) -> Home:
     create_config(home.config)
     info = RepoInfo(full_name="org/tienda", default_branch="main", private=False, archived=False)
-    register(home, info, Stack.PYTHON, "python -m pytest -q")
+    register(home, info, "python", "python -m pytest -q")
     test = (
         "import pathlib, socket, six, tienda, pytest\n"
         "def test_ok():\n"

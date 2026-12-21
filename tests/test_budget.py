@@ -13,7 +13,7 @@ from fragua.budget.guard import BudgetExceeded, BudgetGuard, CheckpointAndEscala
 from fragua.budget.policy import Action, Level, Scope, evaluate, model_cost
 from fragua.cli.main import app
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
-from fragua.config.models import BudgetPolicy, RepoEntry, Stack
+from fragua.config.models import BudgetPolicy, RepoEntry
 from fragua.errors import FraguaError
 from fragua.modes.guard import ConfigModeStore, WriteGuard
 from fragua.modes.kill_switch import KillSwitch
@@ -32,7 +32,7 @@ from tests.fakes import (
 from tests.helpers import make_run
 
 NOW = datetime(2026, 1, 15, 15, 0, tzinfo=UTC)
-REPO = RepoEntry(name="org/a", stack=Stack.PYTHON)
+REPO = RepoEntry(name="org/a", stack="python")
 SCOPE = Scope("org/a", "central", 12)
 POLICY = load_tree(DirectoryTree(TEMPLATE)).policies.budget.model_copy(
     update={"timezone": "America/Argentina/Buenos_Aires"}
@@ -218,7 +218,7 @@ def test_daily_cap_resets_at_local_midnight() -> None:
 
 
 def test_repo_can_override_its_daily_cap() -> None:
-    repo = RepoEntry(name="org/a", stack=Stack.PYTHON, daily_budget_usd=Decimal(1))
+    repo = RepoEntry(name="org/a", stack="python", daily_budget_usd=Decimal(1))
     decision = evaluate([entry("1", issue=13)], POLICY, repo, SCOPE, NOW)
     assert [status.level for status in decision.at(Action.PAUSE)] == [Level.DAY]
 

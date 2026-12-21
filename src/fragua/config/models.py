@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from fragua.stacks import StackName
+
 RepoName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
 Usd = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(ge=0, allow_inf_nan=False)]
@@ -22,14 +24,9 @@ class Mode(StrEnum):
     NORMAL = "normal"
 
 
-class Stack(StrEnum):
-    PYTHON = "python"
-    NODE = "node"
-
-
 class RepoEntry(StrictModel):
     name: RepoName
-    stack: Stack
+    stack: StackName
     test_command: Annotated[str, Field(min_length=1)] | None = None
     """Cómo se prueba el repo. Corre en una shell de Linux, dentro del sandbox."""
     base_branch: str = "main"

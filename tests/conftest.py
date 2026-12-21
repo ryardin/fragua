@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
-from fragua.config.models import Stack
 from fragua.gitio import git
 from fragua.home import Home, default_home
 from fragua.sandbox import SandboxError, check_docker, ensure_image
@@ -63,7 +62,7 @@ def image() -> str:
         if os.environ.get("GITHUB_ACTIONS"):
             raise
         pytest.skip(str(exc))
-    return ensure_image(Stack.PYTHON)
+    return ensure_image("python")
 
 
 @pytest.fixture

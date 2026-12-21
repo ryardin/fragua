@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 
 from fragua import sandbox as sandbox_module
 from fragua.cli import main as cli
-from fragua.config.models import Stack
 from fragua.errors import FraguaError
 from fragua.gitio import git
 from fragua.sandbox import (
@@ -209,7 +208,7 @@ def test_unusable_docker_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SandboxError, match=r"responde|WSL"):
         check_docker()
     with pytest.raises(SandboxError, match="no se pudo armar"):
-        ensure_image(Stack.NODE)
+        ensure_image("node")
     with pytest.raises(SandboxError, match="no se pudo borrar"):
         Sandbox("x", Limits()).close()
 

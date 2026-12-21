@@ -1,0 +1,55 @@
+"""Lo que un perfil de lenguaje le responde al resto de Fragua."""
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Protocol
+
+
+class RepoFiles(Protocol):
+    def paths(self) -> frozenset[str]: ...
+    def read(self, path: str) -> str: ...
+
+
+@dataclass(frozen=True)
+class Detection:
+    stack: str
+    test_command: str | None
+    """`None` si se reconoce el stack pero no cómo se prueba."""
+    reason: str
+
+
+@dataclass(frozen=True)
+class InstallPlan:
+    manifests: tuple[str, ...]
+    """Lo único del repo que entra al sandbox mientras hay red."""
+    online: tuple[str, ...]
+    """Descargan paquetes ya construidos, con los scripts de instalación deshabilitados."""
+    offline: tuple[str, ...]
+    """Corren sin red, ya con el código: acá sí puede ejecutarse código del repo."""
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Todo lo que depende del lenguaje de un repo. El resto de Fragua solo usa esto."""
+
+    name: str
+    """Identificador en la configuración; también la carpeta de su imagen en `images/`."""
+    recognizes: Callable[[frozenset[str]], bool]
+    """Si los archivos de la raíz indican este lenguaje."""
+    detect: Callable[[RepoFiles, frozenset[str]], Detection]
+    """Cómo se prueba el repo, deducido sin ejecutar nada."""
+    install: Callable[[RepoFiles, frozenset[str], str], InstallPlan]
+    """Cómo instalar sus dependencias; recibe también el comando de tests."""
+    registries: tuple[str, ...]
+    """`host:puerto` de los repositorios de paquetes: los únicos destinos con red."""
+    failures: tuple[re.Pattern[str], ...] = ()
+    """Una falla por coincidencia, en la salida de sus herramientas de tests."""
+    missing_tool: re.Pattern[str] | None = None
+    """Última línea de un comando que no arrancó porque falta la herramienta."""
+    proxy_variables: tuple[str, ...] = ()
+    """Variables que reciben la dirección del proxy, además de `HTTP_PROXY` y `HTTPS_PROXY`."""
+    proxy_environment: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Otras variables para que sus instaladores usen el proxy."""
+    offline_environment: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Variables para los pasos de instalación sin red."""

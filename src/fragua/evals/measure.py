@@ -18,6 +18,7 @@ from typing import Annotated, Final, Literal, Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from fragua import stacks
 from fragua.budget.entries import BudgetEntry
 from fragua.budget.guard import BudgetGuard
 from fragua.coder.agent import Coder, Outcome, Status, StepLimit, Task
@@ -192,7 +193,9 @@ class Store:
 
 
 def _shell(command: Sequence[str]) -> str:
-    return shlex.join("python" if part == "{python}" else part for part in command)
+    return shlex.join(
+        stacks.SANDBOX_INTERPRETER if part == stacks.PLACEHOLDER else part for part in command
+    )
 
 
 def with_files(source: Path, tree: str, folder: Path) -> str:

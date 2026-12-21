@@ -12,9 +12,10 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
-from fragua.config.models import RepoName, Stack, StrictModel
+from fragua.config.models import RepoName, StrictModel
 from fragua.config.yamlio import parse_yaml
 from fragua.errors import FraguaError
+from fragua.stacks import RUNTIME, StackName
 
 GOLDEN_MIN: Final = 20
 GOLDEN_MAX: Final = 30
@@ -36,7 +37,7 @@ class GoldenSpec(StrictModel):
     source: NonEmpty
     """Clon local del repo: ruta absoluta, o relativa a la raíz del dataset."""
     base_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
-    stack: Stack = Stack.PYTHON
+    stack: StackName = RUNTIME
     verify: Command = ("bash", "scripts/verify.sh")
     acceptance: Command
 
