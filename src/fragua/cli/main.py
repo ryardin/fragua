@@ -406,13 +406,17 @@ def app_create(
 
 @github_app.command("show")
 def app_show() -> None:
-    """Muestra tu GitHub App y comprueba que GitHub acepta su clave."""
-    credentials = load_credentials(default_home().secrets)
-    if credentials is None:
+    """Muestra tu GitHub App, comprueba su clave y se pone al día si la renombraste."""
+    home = default_home()
+    saved = load_credentials(home.secrets)
+    if saved is None:
         raise FraguaError("todavía no creaste tu App: fragua app create")
-    typer.echo(f"App {credentials.slug}, en la cuenta {credentials.owner}: {credentials.html_url}")
     with _http() as client:
-        GitHubApp(client, credentials).check()
+        credentials = GitHubApp(client, saved).current()
+    if credentials != saved:
+        save_credentials(home.secrets, credentials)
+        typer.echo(f"La App se renombró en GitHub: antes era {saved.slug}. Fragua ya lo sabe.")
+    typer.echo(f"App {credentials.slug}, en la cuenta {credentials.owner}: {credentials.html_url}")
     typer.echo("GitHub acepta su clave.")
     typer.echo(f"Para instalarla en más repos: {credentials.install_url}")
 
