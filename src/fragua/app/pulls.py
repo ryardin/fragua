@@ -8,6 +8,7 @@ GitHub desde la versión base.
 import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from http import HTTPStatus
 from typing import Final
 from urllib.parse import quote
@@ -41,6 +42,12 @@ class PullRequest:
     """Ya estaba abierto para la rama: se actualizó en vez de abrir otro."""
 
 
+class PullState(StrEnum):
+    OPEN = "abierto"
+    CLOSED = "cerrado"
+    MERGED = "integrado"
+
+
 class _Sha(BaseModel):
     sha: str
 
@@ -49,6 +56,11 @@ class _Pull(BaseModel):
     number: int
     html_url: str
     draft: bool = False
+
+
+class _PullState(BaseModel):
+    state: str
+    merged: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,10 +76,13 @@ class PullClient:
         base_tree: str,
         message: str,
         changes: Sequence[FileChange],
+        merge: str | None = None,
     ) -> str:
         """Deja la rama apuntando a un commit nuevo sobre `base_commit`. Devuelve su sha.
 
-        `base_commit` es el padre: la base del repo, o el commit anterior del PR.
+        `base_commit` es el padre: la base del repo, o el commit anterior del PR. Con `merge`, el
+        commit también tiene de padre a ese commit de la base: así el PR se pone al día con ella.
+        `base_tree` es el árbol sobre el que se aplican los cambios.
         """
         entries: list[dict[str, object]] = []
         for change in changes:
@@ -91,7 +106,7 @@ class PullClient:
         commit = self._post(
             repo,
             "git/commits",
-            {"message": message, "tree": tree, "parents": [base_commit]},
+            {"message": message, "tree": tree, "parents": [base_commit, *filter(None, [merge])]},
             "crear el commit",
         )
         self._point(repo, branch, commit)
@@ -123,6 +138,14 @@ class PullClient:
         expect(created, HTTPStatus.CREATED, f"abrir el PR de {branch}")
         pull = parse(TypeAdapter(_Pull), created.content)
         return PullRequest(pull.number, pull.html_url, pull.draft)
+
+    def state(self, repo: str, number: int) -> PullState:
+        found = self._request("GET", f"/repos/{repo}/pulls/{number}", repo)
+        expect(found, HTTPStatus.OK, f"leer el PR #{number}")
+        pull = parse(TypeAdapter(_PullState), found.content)
+        if pull.merged:
+            return PullState.MERGED
+        return PullState.OPEN if pull.state == "open" else PullState.CLOSED
 
     def _point(self, repo: str, branch: str, commit: str) -> None:
         created = self._request(
@@ -175,8 +198,12 @@ class RepoWriter:
         base_tree: str,
         message: str,
         changes: Sequence[FileChange],
+        merge: str | None = None,
     ) -> str:
-        return self.pulls.push(repo, branch, base_commit, base_tree, message, changes)
+        return self.pulls.push(repo, branch, base_commit, base_tree, message, changes, merge)
 
     def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
         return self.pulls.open_draft(repo, branch, base, title, body)
+
+    def pull_state(self, repo: str, number: int) -> PullState:
+        return self.pulls.state(repo, number)

@@ -174,6 +174,9 @@ El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propue
 - **No toma trabajo** si el kill switch está activo o se agotó el presupuesto, y te dice por qué.
 - **Si algo falla de su lado** (Docker, el modelo, la red), avisa en el issue sin dar detalles de tu máquina y lo pasa a `needs-human-decision`. El detalle queda en la terminal.
 - **Consultar no gasta tu cuota de GitHub** cuando no hay cambios.
+- **Si lo detenés con Ctrl+C a mitad de un issue,** Fragua guarda por dónde iba y le pone `paused`. La próxima vez que corras `fragua run`, lo retoma antes que los issues nuevos. Si la terminal se cerró de golpe, lo retoma a los pocos minutos de volver a arrancar.
+- **Al retomar,** el Coder sigue con su cambio a medias. Si ya había un PR, Fragua lo usa en vez de abrir otro: lo pone al día con la rama principal y lo verifica antes de seguir esperando la CI. Si el cambio ya no aplica o deja de pasar los tests, el Coder lo corrige, y eso cuenta como una de las correcciones. Si mientras tanto alguien cerró o integró el PR, Fragua no lo toca.
+- **Al arrancar,** borra los contenedores que haya dejado una corrida que terminó de golpe.
 - `fragua mode set` crea en el repo las labels que usa Fragua: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
 
 ## Dónde queda cada cosa

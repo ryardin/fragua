@@ -1,18 +1,19 @@
 """Recorrido completo de una propuesta: prepara los sandboxes, corre el Coder y verifica."""
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from fragua import stacks
-from fragua.coder.agent import Coder, NewTests, Outcome, Status, Task
+from fragua.coder.agent import CANCELLED, Coder, NewTests, Outcome, Status, Task
 from fragua.coder.draft import Draft
 from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
 from fragua.config.models import ToolName
-from fragua.errors import FraguaError
+from fragua.errors import Cancelled, FraguaError
 from fragua.obs.trace import RunContext
-from fragua.sandbox import CommandResult, Limits, cannot_launch
+from fragua.sandbox import CommandResult, Limits, Sandbox, cannot_launch
 from fragua.workspace import open_workspace
 
 
@@ -39,28 +40,10 @@ def propose(
     if not tools:
         raise FraguaError("el rol `coder` no tiene herramientas (`tools`) en routing_rules.yaml")
 
-    def on_blocked(destination: str) -> None:
-        run.emit("egress_blocked", {"destination": destination})
-        notify(f"Conexión bloqueada durante la instalación: {destination}")
-
-    def workspace(version: str, hours: int):
-        limits = Limits(lifetime_seconds=hours * 3600)
-        return open_workspace(
-            project.stack,
-            project.source,
-            version,
-            task.test_command,
-            on_blocked,
-            limits,
-            project.folder,
-        )
-
+    workspace = _workspaces(run, project, task.test_command, notify)
     notify("Preparando el entorno y corriendo los tests actuales…")
     with workspace(project.commit, 4) as sandbox:
-        baseline = sandbox.run(task.test_command, project.test_timeout)
-        if reason := baseline.launch_error:
-            # Ninguna propuesta podría pasar la verificación: no tiene sentido gastar en el modelo.
-            raise FraguaError(cannot_launch(task.test_command, reason, run.repo or "owner/repo"))
+        baseline = _baseline(run, project, task.test_command, sandbox)
         draft = Draft(project.source, project.commit, start)
         if not stacks.has_tests(draft.paths()):
             run.emit("repo_without_tests", {"command": task.test_command})
@@ -83,10 +66,64 @@ def propose(
         result = NewTests.NONE
     else:
         notify("Comprobando que los tests nuevos fallen sin el resto del cambio…")
-        with workspace(draft.overlay(changed), 1) as original:
-            result = _without_fix(baseline, original.run(task.test_command, project.test_timeout))
+        try:
+            with workspace(draft.overlay(changed), 1) as original:
+                output = original.run(task.test_command, project.test_timeout)
+        except KeyboardInterrupt:
+            # La propuesta ya pasó la verificación: no se pierde por cortar esta comprobación.
+            return replace(outcome, status=Status.INTERRUPTED, error=Cancelled(CANCELLED))
+        result = _without_fix(baseline, output)
     run.emit("new_tests_checked", {"result": result.value, "files": len(changed)})
     return replace(outcome, new_tests=result)
+
+
+def check(
+    run: RunContext,
+    project: Project,
+    test_command: str,
+    tree: str,
+    notify: Callable[[str], None],
+) -> Verification:
+    """Verifica una propuesta ya hecha sobre la versión `project.commit`, sin el modelo."""
+    workspace = _workspaces(run, project, test_command, notify)
+    notify("Corriendo los tests de la versión actual…")
+    with workspace(project.commit, 1) as sandbox:
+        baseline = _baseline(run, project, test_command, sandbox)
+    notify("Verificando la propuesta en un entorno limpio…")
+    with workspace(tree, 1) as clean:
+        return judge(baseline, clean.run(test_command, project.test_timeout))
+
+
+def _workspaces(
+    run: RunContext, project: Project, test_command: str, notify: Callable[[str], None]
+) -> Callable[[str, int], AbstractContextManager[Sandbox]]:
+    def on_blocked(destination: str) -> None:
+        run.emit("egress_blocked", {"destination": destination})
+        notify(f"Conexión bloqueada durante la instalación: {destination}")
+
+    def workspace(version: str, hours: int) -> AbstractContextManager[Sandbox]:
+        limits = Limits(lifetime_seconds=hours * 3600)
+        return open_workspace(
+            project.stack,
+            project.source,
+            version,
+            test_command,
+            on_blocked,
+            limits,
+            project.folder,
+        )
+
+    return workspace
+
+
+def _baseline(
+    run: RunContext, project: Project, test_command: str, sandbox: Sandbox
+) -> CommandResult:
+    baseline = sandbox.run(test_command, project.test_timeout)
+    if reason := baseline.launch_error:
+        # Ninguna propuesta podría pasar la verificación: no tiene sentido gastar en el modelo.
+        raise FraguaError(cannot_launch(test_command, reason, run.repo or "owner/repo"))
+    return baseline
 
 
 def _without_fix(baseline: CommandResult, without: CommandResult) -> NewTests:

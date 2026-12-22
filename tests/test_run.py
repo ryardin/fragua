@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient, Marking
-from fragua.app.pulls import FileChange, PullRequest
+from fragua.app.pulls import FileChange, PullRequest, PullState
 from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_pinned, load_tree
@@ -25,7 +25,7 @@ from fragua.obs.trace import RunContext
 from fragua.run import FAILED, LEASE_TTL, GitHubWriter, Job, NotWriting, Runner, Taker, Worker
 from fragua.scaffold import create_config
 from fragua.state.labels import InvalidTransition, Status
-from fragua.state.store import Key, StaleFencingToken, WorkState
+from fragua.state.store import Checkpoint, Key, StaleFencingToken, WorkState
 from tests.conftest import commit_all
 from tests.fakes import FakeClock, FakeSwitchSource, MemoryArtifacts, MemoryTraceSink
 from tests.helpers import make_run
@@ -352,17 +352,26 @@ class HandsOver:
         job.issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
         job.issue.save(Status.NEEDS_HUMAN_DECISION, {"reason": "prueba"})
 
+    def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        self.work(job)
+
 
 @dataclass
 class FakeWriter:
     calls: list[str] = field(default_factory=list[str])
     pushed: list[tuple[FileChange, ...]] = field(default_factory=list[tuple[FileChange, ...]])
     bodies: list[str] = field(default_factory=list[str])
+    parents: list[str] = field(default_factory=list[str])
+    commits: int = 0
+    pull: PullState = PullState.OPEN
+    fail_on: str = ""
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
 
     def move(self, repo: str, number: int, current: Status, target: Status) -> None:
+        if f"{current}->{target}" == self.fail_on:
+            raise FraguaError("GitHub no responde")
         self.calls.append(f"{current}->{target}")
 
     def comment(self, repo: str, number: int, body: str) -> None:
@@ -376,15 +385,22 @@ class FakeWriter:
         base_tree: str,
         message: str,
         changes: Sequence[FileChange],
+        merge: str | None = None,
     ) -> str:
-        self.calls.append(f"commit en {branch}: {message}")
+        self.calls.append(f"commit en {branch}: {message}" + (f" (trae {merge})" if merge else ""))
         self.pushed.append(tuple(changes))
-        return "c0ffee"
+        self.parents.append(base_commit)
+        self.commits += 1
+        return "c0ffee" if self.commits == 1 else f"c0ffee{self.commits}"
 
     def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
         self.calls.append(f"PR {branch} -> {base}: {title}")
         self.bodies.append(body)
         return PullRequest(12, f"https://github.com/{repo}/pull/12", draft=True)
+
+    def pull_state(self, repo: str, number: int) -> PullState:
+        self.calls.append(f"estado del PR #{number}")
+        return self.pull
 
 
 @dataclass
@@ -486,6 +502,9 @@ class LosesItsLease:
         )
         job.issue.comment("tarde")
 
+    def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        self.work(job)
+
 
 @pytest.mark.scenario("STATE-002-S1")
 def test_a_run_that_lost_the_issue_does_not_write_to_github(setup: Setup, tmp_path: Path) -> None:
@@ -561,6 +580,19 @@ def model_ready(monkeypatch: pytest.MonkeyPatch) -> None:
         return "anthropic/modelo"
 
     monkeypatch.setattr(cli, "check_role", ready)
+
+
+@pytest.fixture(autouse=True)
+def docker_clean(monkeypatch: pytest.MonkeyPatch) -> list[frozenset[str]]:
+    """Al arrancar, `run` busca contenedores de corridas anteriores: acá no hay Docker."""
+    asked: list[frozenset[str]] = []
+
+    def sweep(alive: frozenset[str]) -> int:
+        asked.append(alive)
+        return 0
+
+    monkeypatch.setattr(cli, "sweep", sweep)
+    return asked
 
 
 def test_run_takes_a_marked_issue(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:

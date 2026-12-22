@@ -1,21 +1,30 @@
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from fragua.budget.guard import BudgetGuard, WarningLog
-from fragua.coder.agent import Coder, NewTests, Outcome, Status, Task
+from fragua.coder import propose as propose_module
+from fragua.coder.agent import Attempt, Coder, NewTests, Outcome, Previous, Status, Task
 from fragua.coder.draft import Draft, DraftError
-from fragua.coder.propose import Project, _without_fix, propose  # pyright: ignore[reportPrivateUsage]
+from fragua.coder.propose import (  # pyright: ignore[reportPrivateUsage]
+    Project,
+    _without_fix,  # pyright: ignore[reportPrivateUsage]
+    check,
+    propose,
+)
 from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.config.models import CoderPolicy, ToolName
-from fragua.errors import FraguaError
+from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import git
 from fragua.llm.messages import (
     ModelError,
+    ModelInterrupted,
     Reply,
     ToolCall,
     ToolResult,
@@ -689,16 +698,169 @@ def test_a_correction_starts_from_the_previous_proposal(draft: Draft, source: Pa
     assert runner.log == [("load", "app.py", "nuevo.py"), ("run", "pytest")]
 
 
-def test_the_ci_log_reaches_the_coder_as_external_text(scene: Scene) -> None:
+@pytest.mark.parametrize(
+    ("previous", "origin", "says_"),
+    [
+        (Previous.CI, "log de la CI", "la CI del repo falló"),
+        (Previous.CONFLICT, "cambio anterior", "ya no aplica sin conflictos"),
+        (Previous.STALE, "verificación", "la verificación falla"),
+    ],
+)
+def test_earlier_work_reaches_the_coder_as_external_text(
+    scene: Scene, previous: Previous, origin: str, says_: str
+) -> None:
     provider = ScriptedProvider([says("nada que cambiar")])
     coder = Coder(scene.router(provider), CoderPolicy(), lambda: None)
-    task = replace(TASK, ci_log="FAILED tests/test_a.py::test_x")
+    task = replace(TASK, previous=previous, evidence="FAILED tests/test_a.py::test_x")
     box = Toolbox(Workbench(scene.draft, FakeRunner()), ALL)
     coder.solve(scene.run, task, box, ran(0), lambda tree: PASSED)
     first = provider.requests[0].messages[0]
     assert isinstance(first, UserMessage)
-    logs = [p for p in first.parts if isinstance(p, Untrusted) and p.origin == "log de la CI"]
-    assert [p.text for p in logs] == ["FAILED tests/test_a.py::test_x"]
-    assert any("la CI del repo falló" in p for p in first.parts if isinstance(p, str))
-    # Sin log, el pedido no habla de la CI.
-    assert TASK.ci_log == ""
+    external = [p for p in first.parts if isinstance(p, Untrusted) and p.origin == origin]
+    assert [p.text for p in external] == ["FAILED tests/test_a.py::test_x"]
+    assert any(says_ in p for p in first.parts if isinstance(p, str))
+
+
+def test_a_paused_coder_is_told_to_continue(scene: Scene) -> None:
+    provider = ScriptedProvider([says("nada que cambiar")])
+    coder = Coder(scene.router(provider), CoderPolicy(), lambda: None)
+    box = Toolbox(Workbench(scene.draft, FakeRunner()), ALL)
+    coder.solve(scene.run, replace(TASK, previous=Previous.PAUSED), box, ran(0), lambda t: PASSED)
+    first = provider.requests[0].messages[0]
+    assert isinstance(first, UserMessage)
+    assert any("seguí desde ahí" in p for p in first.parts if isinstance(p, str))
+    assert not [p for p in first.parts if isinstance(p, Untrusted) and "anterior" in p.origin]
+
+
+def test_a_new_request_talks_about_no_earlier_work(scene: Scene) -> None:
+    provider = ScriptedProvider([says("nada que cambiar")])
+    coder = Coder(scene.router(provider), CoderPolicy(), lambda: None)
+    box = Toolbox(Workbench(scene.draft, FakeRunner()), ALL)
+    coder.solve(scene.run, TASK, box, ran(0), lambda tree: PASSED)
+    first = provider.requests[0].messages[0]
+    assert isinstance(first, UserMessage)
+    texts = " ".join(p for p in first.parts if isinstance(p, str))
+    assert "Ya hiciste" not in texts
+    assert "Ya empezaste" not in texts
+    assert (TASK.previous, TASK.evidence) == (None, "")
+
+
+class StoppedRunner(FakeRunner):
+    """Un comando que se corta con Ctrl+C."""
+
+    def run(self, command: str, timeout: float) -> CommandResult:
+        raise KeyboardInterrupt
+
+
+def cancelled_in_model() -> ModelInterrupted:
+    error = ModelInterrupted("cancelaste la llamada al modelo")
+    error.__cause__ = KeyboardInterrupt()
+    return error
+
+
+@pytest.mark.scenario("CHK-001-S1")
+@pytest.mark.parametrize("where", ["modelo", "comando"])
+def test_ctrl_c_keeps_the_unfinished_change(scene: Scene, where: str) -> None:
+    replies: list[Reply | ModelError] = [edit("a - b", "a + b")]
+    if where == "modelo":
+        runner = FakeRunner()
+        replies.append(cancelled_in_model())
+    else:
+        runner = StoppedRunner()
+        replies.append(says("", call("ejecutar", comando="pytest")))
+    coder = Coder(scene.router(ScriptedProvider(replies)), CoderPolicy(), lambda: None)
+    box = Toolbox(Workbench(scene.draft, runner), ALL)
+    outcome = coder.solve(scene.run, TASK, box, ran(0), lambda tree: PASSED)
+    assert outcome.status is Status.INTERRUPTED
+    assert isinstance(outcome.error, Cancelled)
+    assert outcome.tree == scene.draft.tree != scene.draft.base
+    assert "+    return a + b" in outcome.diff
+
+
+def test_other_interruptions_are_not_a_cancellation(scene: Scene) -> None:
+    provider = ScriptedProvider([ModelInterrupted("se cortó la conexión")])
+    coder = Coder(scene.router(provider), CoderPolicy(), lambda: None)
+    box = Toolbox(Workbench(scene.draft, FakeRunner()), ALL)
+    outcome = coder.solve(scene.run, TASK, box, ran(0), lambda tree: PASSED)
+    assert outcome.status is Status.INTERRUPTED
+    assert not isinstance(outcome.error, Cancelled)
+    assert outcome.tree == scene.draft.base
+
+
+# --- Recorrido completo, sin Docker
+
+
+@dataclass
+class Workspaces:
+    """Reemplaza los sandboxes: anota qué versión se abrió y corta donde se le pida."""
+
+    opened: list[str] = field(default_factory=list[str])
+    stop_on: int = 0
+    """Número de sandbox (desde 1) en el que llega un Ctrl+C."""
+    result: CommandResult = field(default_factory=lambda: ran(0))
+
+    def __call__(self, stack: str, source: Path, version: str, *args: object) -> object:
+        @contextmanager
+        def workspace() -> Generator[FakeRunner]:
+            self.opened.append(version)
+            if len(self.opened) == self.stop_on:
+                raise KeyboardInterrupt
+            yield FakeRunner(self.result)
+
+        return workspace()
+
+
+@dataclass(frozen=True)
+class WritesATest:
+    """Un Coder que agrega un test y termina con la propuesta aceptada."""
+
+    def solve(
+        self, run: RunContext, task: Task, toolbox: Toolbox, baseline: CommandResult, verify: object
+    ) -> Outcome:
+        draft = toolbox.bench.draft
+        draft.create("tests/test_nuevo.py", "def test_x():\n    assert True\n")
+        attempt = Attempt("Listo", draft.tree, PASSED)
+        return Outcome(Status.SOLVED, "Listo", draft.diff(), (), (attempt,), tree=draft.tree)
+
+
+def test_ctrl_c_while_checking_the_new_tests_keeps_the_proposal(
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spaces = Workspaces(stop_on=2)
+    monkeypatch.setattr(propose_module, "open_workspace", spaces)
+    project = Project("python", source, "HEAD", "r")
+    coder = cast(Coder, WritesATest())
+    outcome = propose(run, coder, project, TASK, ALL, lambda _: None)
+    assert outcome.status is Status.INTERRUPTED
+    assert isinstance(outcome.error, Cancelled)
+    assert outcome.attempts[-1].tree == outcome.tree
+    assert len(spaces.opened) == 2
+
+
+@pytest.mark.parametrize(("code", "accepted"), [(0, True), (1, False)])
+def test_a_proposal_is_checked_on_the_base_without_the_model(
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, code: int, accepted: bool
+) -> None:
+    tree = git(source, "rev-parse", "HEAD^{tree}").strip()
+    project = Project("python", source, "HEAD", "r")
+    baseline = Workspaces()
+    # La base pasa; la propuesta, según el caso.
+    results = iter([ran(0), ran(code, *(("tests/test_a.py::test_x",) if code else ()))])
+
+    def opened(stack: str, src: Path, version: str, *args: object) -> object:
+        @contextmanager
+        def workspace() -> Generator[FakeRunner]:
+            baseline.opened.append(version)
+            yield FakeRunner(next(results))
+
+        return workspace()
+
+    monkeypatch.setattr(propose_module, "open_workspace", opened)
+    notes: list[str] = []
+    verification = check(run, project, "pytest", tree, notes.append)
+    assert verification.accepted is accepted
+    assert baseline.opened == ["HEAD", tree]
+    assert notes == [
+        "Corriendo los tests de la versión actual…",
+        "Verificando la propuesta en un entorno limpio…",
+    ]

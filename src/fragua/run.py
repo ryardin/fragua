@@ -4,6 +4,9 @@ Cada vuelta mira los issues con `ready-for-dev` de los repos en modo normal. Ign
 marcó alguien que no está en `allowed_users`, y si el freno o el presupuesto lo impiden no toma
 ninguno. Si puede, toma el marcado hace más tiempo: lease, label `in-progress` y a trabajar.
 Mientras trabaja renueva el lease; si algo sale mal, deja el issue a una persona.
+
+Antes que los issues nuevos retoma los que quedaron a medias: los que se pausaron con Ctrl+C
+(label `paused`) y los de una corrida que terminó de golpe, cuando vence su lease.
 """
 
 import threading
@@ -16,16 +19,18 @@ from typing import Final, Protocol
 from pydantic import JsonValue
 
 from fragua.app.issues import Marking
-from fragua.app.pulls import FileChange, PullRequest
+from fragua.app.pulls import FileChange, PullRequest, PullState
 from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
 from fragua.modes.guard import Effect, EffectKind, Executed, Proposed, WriteGuard
 from fragua.modes.kill_switch import KillSwitchActive
 from fragua.obs.trace import RunContext
+from fragua.sandbox import owned_by
 from fragua.state.labels import Status
-from fragua.state.store import Item, Key, Lease, LeaseLost, WorkState, fenced
+from fragua.state.store import Checkpoint, Item, Key, Lease, LeaseLost, WorkState, fenced
 
-LEASE_TTL: Final = timedelta(minutes=15)
+LEASE_TTL: Final = timedelta(minutes=3)
+"""Corto: si la corrida termina de golpe, el issue se retoma a los pocos minutos."""
 RENEW_EVERY: Final = LEASE_TTL.total_seconds() / 3
 
 
@@ -48,11 +53,14 @@ class GitHubWriter(Protocol):
         base_tree: str,
         message: str,
         changes: Sequence[FileChange],
+        merge: str | None = None,
     ) -> str: ...
 
     def open_draft(
         self, repo: str, branch: str, base: str, title: str, body: str
     ) -> PullRequest: ...
+
+    def pull_state(self, repo: str, number: int) -> PullState: ...
 
 
 class NotWriting(FraguaError):
@@ -102,11 +110,14 @@ class GuardedIssue:
         message: str,
         changes: Sequence[FileChange],
         diff: str,
+        merge: str | None = None,
     ) -> str:
         return self._write(
             EffectKind.PUSH,
             f"#{self.number}: commit en `{branch}`",
-            lambda: self.writer.push(self.repo, branch, base_commit, base_tree, message, changes),
+            lambda: self.writer.push(
+                self.repo, branch, base_commit, base_tree, message, changes, merge
+            ),
             diff,
         )
 
@@ -117,6 +128,13 @@ class GuardedIssue:
             lambda: self.writer.open_draft(self.repo, branch, base, title, body),
             body,
         )
+
+    def pull_state(self, number: int) -> PullState:
+        return self.writer.pull_state(self.repo, number)
+
+    def keep(self, data: dict[str, JsonValue]) -> None:
+        """Guarda el checkpoint: por dónde va el trabajo, para retomarlo si Fragua se detiene."""
+        self.state.keep(self.lease, data, self.clock())
 
     def save(self, status: Status, data: dict[str, JsonValue]) -> Item:
         key = self.lease.key
@@ -148,11 +166,39 @@ class Job:
 class Worker(Protocol):
     def work(self, job: Job) -> None: ...
 
+    def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        """Sigue un trabajo que quedó a medias, desde su checkpoint si lo tiene."""
+        ...
+
+
+def _marking_data(marking: Marking) -> dict[str, JsonValue]:
+    return {
+        "event": marking.event_id,
+        "actor": marking.actor,
+        "title": marking.title,
+        "at": marking.at.isoformat(),
+    }
+
+
+def marking_of(repo: str, item: Item) -> Marking:
+    """La marca de un issue a medias, como se guardó al tomarlo."""
+    data = item.data
+    at = data.get("at")
+    return Marking(
+        repo,
+        item.key.issue,
+        str(data.get("title", "")),
+        str(data.get("event", "")),
+        str(data.get("actor", "")),
+        datetime.fromisoformat(at) if isinstance(at, str) else item.updated_at,
+    )
+
 
 FAILED: Final = (
     "Fragua no pudo terminar este issue por un error de su lado. Lo deja para que decida una "
     "persona. El detalle quedó en la terminal donde corre `fragua run`."
 )
+PAUSED: Final = "Guardé por dónde iba {issue}: lo retomo la próxima vez que corras `fragua run`."
 
 
 @contextmanager
@@ -203,19 +249,30 @@ class Taker:
     renew_every: float = RENEW_EVERY
 
     def __call__(self, marking: Marking, repo: RepoEntry) -> bool:
-        lease = self.state.acquire(
-            Key.of(repo.name, marking.number), self.owner, LEASE_TTL, self.clock()
-        )
+        return self._hold(marking, repo, None)
+
+    def resume(self, item: Item, repo: RepoEntry) -> bool:
+        """Retoma un issue que quedó a medias."""
+        return self._hold(marking_of(repo.name, item), repo, item)
+
+    def _hold(self, marking: Marking, repo: RepoEntry, unfinished: Item | None) -> bool:
+        key = Key.of(repo.name, marking.number)
+        lease = self.state.acquire(key, self.owner, LEASE_TTL, self.clock())
         if lease is None:
             self.notify(f"{repo.name}#{marking.number} ya lo está trabajando otra corrida.")
             return False
         run = self.new_run(repo, marking.number)
-        run.emit("issue_taken", {"event": marking.event_id, "actor": marking.actor})
-        self.notify(f"Tomé {repo.name}#{marking.number}: {marking.title}")
+        if unfinished is None:
+            run.emit("issue_taken", {"event": marking.event_id, "actor": marking.actor})
+            self.notify(f"Tomé {repo.name}#{marking.number}: {marking.title}")
+        else:
+            run.emit("issue_resumed", {"state": unfinished.state})
+            self.notify(f"Retomo {repo.name}#{marking.number}: {marking.title}")
         try:
             with (
                 renewing(self.state, lease, run, self.clock, self.renew_every),
                 self.writer_for(repo.name) as writer,
+                owned_by(self.owner),
             ):
                 issue = GuardedIssue(
                     writer,
@@ -228,18 +285,46 @@ class Taker:
                     self.clock,
                 )
                 issue.ensure_labels()
-                issue.move(Status.READY_FOR_DEV, Status.IN_PROGRESS)
-                issue.save(Status.IN_PROGRESS, {"event": marking.event_id})
-                self.state.first_time(marking.event_id, self.clock())
+                job = Job(marking, repo, issue)
+                if unfinished is None:
+                    issue.move(Status.READY_FOR_DEV, Status.IN_PROGRESS)
+                    issue.save(Status.IN_PROGRESS, _marking_data(marking))
+                    # Un checkpoint de otra vez que se trabajó el issue no sirve para esta.
+                    issue.keep({})
+                    self.state.first_time(marking.event_id, self.clock())
+                else:
+                    if unfinished.state == Status.PAUSED:
+                        issue.move(Status.PAUSED, Status.IN_PROGRESS)
+                    issue.save(Status.IN_PROGRESS, dict(unfinished.data))
                 try:
-                    self.worker.work(Job(marking, repo, issue))
+                    if unfinished is None:
+                        self.worker.work(job)
+                    else:
+                        self.worker.resume(job, self.state.checkpoint(key))
                 except (LeaseLost, KillSwitchActive, NotWriting):
                     raise
                 except FraguaError as exc:
                     self._hand_over(issue, run, exc)
+                except KeyboardInterrupt:
+                    self._pause(issue, run)
+                    raise
         finally:
             self.state.release(lease)
         return True
+
+    def _pause(self, issue: GuardedIssue, run: RunContext) -> None:
+        """Ctrl+C: el issue queda en `paused` con su checkpoint, para retomarlo al volver."""
+        item = self.state.item(issue.lease.key)
+        if item is None or item.state != Status.IN_PROGRESS:
+            return
+        run.emit("work_paused", {})
+        try:
+            issue.move(Status.IN_PROGRESS, Status.PAUSED)
+        except FraguaError as exc:
+            # Sin la label igual se retoma: lo que manda es el estado guardado.
+            self.notify(f"No pude poner la label `paused`: {exc}")
+        issue.save(Status.PAUSED, dict(item.data))
+        self.notify(PAUSED.format(issue=f"{issue.repo}#{issue.number}"))
 
     def _hand_over(self, issue: GuardedIssue, run: RunContext, error: FraguaError) -> None:
         """El trabajo falló: lo deja a una persona. El detalle queda solo en la máquina."""
@@ -260,6 +345,8 @@ class Runner:
     new_run: Callable[[RepoEntry, int], RunContext]
     notify: Callable[[str], None]
     clock: Callable[[], datetime]
+    resume: Callable[[Item, RepoEntry], bool] = lambda item, repo: False
+    """Retoma un issue que quedó a medias."""
     _pending: dict[str, list[Marking]] = field(default_factory=dict[str, list[Marking]])
 
     def tick(self, repos: Sequence[RepoEntry]) -> Marking | None:
@@ -268,6 +355,19 @@ class Runner:
             found = self.markings.marked(repo.name)
             if found is not None:
                 self._pending[repo.name.lower()] = found
+        for item in self.state.unfinished(self.clock()):
+            watched = next(
+                (repo for repo in repos if Key.of(repo.name, 0).repo == item.key.repo), None
+            )
+            if watched is None:
+                continue
+            if reason := self.blocked(watched):
+                self.notify(
+                    f"{watched.name}#{item.key.issue} quedó a medias, pero Fragua no toma "
+                    f"trabajo: {reason}"
+                )
+                return None
+            return marking_of(watched.name, item) if self.resume(item, watched) else None
         queue: list[tuple[Marking, RepoEntry]] = []
         for repo in repos:
             for marking in self._pending.get(repo.name.lower(), []):

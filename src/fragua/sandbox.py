@@ -8,8 +8,9 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -20,6 +21,9 @@ from fragua.errors import FraguaError
 from fragua.gitio import git
 
 LABEL: Final = "fragua.sandbox"
+OWNER_LABEL: Final = "fragua.owner"
+"""Qué corrida de `fragua run` creó el contenedor o la red: sin ella, se borran al arrancar."""
+_OWNER: ContextVar[str] = ContextVar("fragua_sandbox_owner", default="")
 INSTALL_URL: Final = "https://docs.docker.com/get-started/get-docker/"
 _USER: Final = "1000:1000"
 _CONTROL_TIMEOUT: Final = 60
@@ -162,6 +166,53 @@ def ensure_image(stack: str, on_build: Callable[[], None] = lambda: None) -> str
     return image
 
 
+@contextmanager
+def owned_by(owner: str) -> Generator[None]:
+    """Los contenedores y redes que se creen en el bloque llevan la marca de esa corrida."""
+    token = _OWNER.set(owner)
+    try:
+        yield
+    finally:
+        _OWNER.reset(token)
+
+
+def labels() -> tuple[str, ...]:
+    """Opciones `--label` para todo lo que crea Fragua en Docker."""
+    owner = _OWNER.get()
+    return ("--label", LABEL, *(("--label", f"{OWNER_LABEL}={owner}") if owner else ()))
+
+
+def sweep(alive: Collection[str]) -> int:
+    """Borra contenedores y redes de corridas que ya no trabajan. Devuelve cuántos borró.
+
+    Solo toca lo que lleva la marca de una corrida de `fragua run`: lo de `try` o de otra
+    corrida en curso queda.
+    """
+    removed = 0
+    for kind in ("container", "network"):
+        listing = docker(
+            kind,
+            "ls",
+            *(("--all",) if kind == "container" else ()),
+            "--filter",
+            f"label={OWNER_LABEL}",
+            "--format",
+            f'{{{{.ID}}}} {{{{.Label "{OWNER_LABEL}"}}}}',
+        )
+        if listing.returncode != 0:
+            raise SandboxError(f"no se pudo revisar Docker: {listing.stderr.strip()}")
+        for line in listing.stdout.splitlines():
+            name, _, owner = line.strip().partition(" ")
+            if not name or owner in alive:
+                continue
+            if kind == "container":
+                remove_container(name)
+            else:
+                docker("network", "rm", name)
+            removed += 1
+    return removed
+
+
 def remove_container(name: str) -> None:
     result = docker("rm", "--force", "--volumes", name)
     gone = ("No such container", "already in progress")
@@ -286,7 +337,7 @@ def open_sandbox(
     try:
         started = docker(
             *("run", "--detach", "--rm", "--init", "--pull", "never"),
-            *("--name", sandbox.name, "--label", LABEL, *HARDENING),
+            *("--name", sandbox.name, *labels(), *HARDENING),
             *("--network", network, "--log-driver", "none"),
             *("--cpus", str(cpus), "--pids-limit", str(limits.processes)),
             *("--memory", f"{limits.memory_mb}m", "--memory-swap", f"{limits.memory_mb}m"),

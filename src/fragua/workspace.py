@@ -22,6 +22,7 @@ from fragua.sandbox import (
     SandboxError,
     docker,
     ensure_image,
+    labels,
     open_sandbox,
     remove_container,
 )
@@ -77,13 +78,13 @@ def open_egress(allowed: tuple[str, ...], lifetime: int) -> Generator[Egress]:
     script = resources.files("fragua").joinpath("egress_proxy.py").read_text(encoding="utf-8")
     try:
         _checked(
-            *("network", "create", "--internal", "--label", LABEL),
+            *("network", "create", "--internal", *labels()),
             # Sin esto, en Linux la red interna llega a los servicios de la propia máquina.
             *("--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", name),
         )
         _checked(
             *("run", "--detach", "--rm", "--init", "--pull", "never", *HARDENING),
-            *("--name", proxy, "--label", LABEL, "--user", "1000:1000"),
+            *("--name", proxy, *labels(), "--user", "1000:1000"),
             *("--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64"),
             *("--log-driver", "json-file", "--log-opt", "max-size=1m"),
             *("--entrypoint", stacks.TOOLS_INTERPRETER, image, "-c", script),

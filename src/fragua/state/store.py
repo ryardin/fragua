@@ -7,6 +7,7 @@ Vive en SQLite, en la carpeta de estado del usuario. Cada operación es una tran
 - **Fencing token:** cada adquisición recibe un número mayor que todos los anteriores de ese
   issue. Una corrida con un número viejo ya no puede escribir, aunque crea que sigue siendo dueña.
 - **Versión:** cada cambio de estado indica qué versión leyó; si otro escribió antes, falla.
+- **Checkpoint:** por dónde iba el trabajo de un issue, para retomarlo si Fragua se detiene.
 """
 
 import json
@@ -23,7 +24,7 @@ from pydantic import JsonValue
 from fragua.errors import FraguaError
 from fragua.obs.trace import RunContext
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS leases (
     repo TEXT NOT NULL,
@@ -51,6 +52,13 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY,
     seen_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    saved_at TEXT NOT NULL,
+    PRIMARY KEY (repo, issue)
 );
 """
 
@@ -97,6 +105,17 @@ class Item:
     version: int
     data: Mapping[str, JsonValue]
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    key: Key
+    data: Mapping[str, JsonValue]
+    saved_at: datetime
+
+
+UNFINISHED: Final = ("in-progress", "paused")
+"""Estados de un issue que una corrida empezó y no terminó."""
 
 
 @dataclass(frozen=True)
@@ -174,6 +193,12 @@ class WorkState:
                 (lease.key.repo, lease.key.issue, lease.token),
             )
 
+    def alive(self, now: datetime) -> frozenset[str]:
+        """Las corridas que tienen un lease vigente."""
+        with self._transaction() as db:
+            rows = db.execute("SELECT owner, expires_at FROM leases").fetchall()
+        return frozenset(owner for owner, expires in rows if datetime.fromisoformat(expires) > now)
+
     def check(self, lease: Lease, now: datetime) -> None:
         """Falla si la corrida ya no puede escribir sobre el issue."""
         with self._transaction() as db:
@@ -237,6 +262,46 @@ class WorkState:
                     f"(versión {expected_version})"
                 )
         return Item(key, state, expected_version + 1, data, now)
+
+    def unfinished(self, now: datetime) -> list[Item]:
+        """Issues que quedaron a medias y nadie trabaja: el más viejo primero."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT items.repo, items.issue, state, version, data, updated_at, expires_at "
+                "FROM items LEFT JOIN leases "
+                "ON leases.repo = items.repo AND leases.issue = items.issue "
+                "WHERE state IN (?, ?) ORDER BY updated_at, items.repo, items.issue",
+                UNFINISHED,
+            ).fetchall()
+        return [
+            Item(
+                Key(repo, issue), state, version, json.loads(data), datetime.fromisoformat(updated)
+            )
+            for repo, issue, state, version, data, updated, expires in rows
+            if expires is None or datetime.fromisoformat(expires) <= now
+        ]
+
+    # Checkpoints
+
+    def keep(self, lease: Lease, data: Mapping[str, JsonValue], now: datetime) -> None:
+        """Guarda por dónde va el trabajo del issue, en lugar del checkpoint anterior."""
+        key = lease.key
+        with self._transaction() as db:
+            self._check(db, lease, now)
+            db.execute(
+                "INSERT OR REPLACE INTO checkpoints VALUES (?, ?, ?, ?)",
+                (key.repo, key.issue, json.dumps(data, sort_keys=True), now.isoformat()),
+            )
+
+    def checkpoint(self, key: Key) -> Checkpoint | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT data, saved_at FROM checkpoints WHERE repo = ? AND issue = ?",
+                (key.repo, key.issue),
+            ).fetchone()
+        if row is None:
+            return None
+        return Checkpoint(key, json.loads(row[0]), datetime.fromisoformat(row[1]))
 
     # Eventos de GitHub
 

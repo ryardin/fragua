@@ -38,7 +38,8 @@ from fragua.budget.policy import LEVEL_NAMES, Action, Scope, evaluate
 from fragua.cli import spanish
 from fragua.clock import utc_now
 from fragua.coder.agent import Coder, NewTests, Status, Task
-from fragua.coder.propose import Project, propose
+from fragua.coder.propose import Project, check, propose
+from fragua.coder.verify import Verification
 from fragua.config.edit import edit_config, require_config, use_model
 from fragua.config.loader import (
     REPOS,
@@ -105,7 +106,15 @@ from fragua.proposals import (
     saved_proposals,
 )
 from fragua.run import GitHubWriter, Job, Runner, Taker
-from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
+from fragua.sandbox import (
+    Limits,
+    SandboxError,
+    cannot_launch,
+    check_docker,
+    ensure_image,
+    open_sandbox,
+    sweep,
+)
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.state.store import WorkState
@@ -462,10 +471,8 @@ def run_forever(
                 ConfigModeStore(pinned.config), switch, FileArtifactStore(state_dir / "artifacts")
             )
 
-        runner = Runner(
-            IssueClient(client, tokens),
-            state,
-            lambda marking, repo: Taker(
+        def taker() -> Taker:
+            return Taker(
                 state,
                 writer_for,
                 guard(),
@@ -475,17 +482,26 @@ def run_forever(
                     checks.log,
                     typer.echo,
                     pinned.config.policies.coder.max_pr_retries,
+                    _latest(tokens, config_repo),
+                    _verifier(config_repo, sink, instance_id, timeout),
                 ),
                 new_run,
                 utc_now,
                 f"{instance_id}-{uuid.uuid4().hex[:8]}",
                 typer.echo,
-            )(marking, repo),
+            )
+
+        runner = Runner(
+            IssueClient(client, tokens),
+            state,
+            lambda marking, repo: taker()(marking, repo),
             blocked,
             new_run,
             typer.echo,
             utc_now,
+            lambda item, repo: taker().resume(item, repo),
         )
+        _sweep(state)
         watched: tuple[str, ...] = ()
         try:
             while True:
@@ -512,6 +528,17 @@ def run_forever(
             typer.echo("Fragua se detuvo.")
         finally:
             tokens.close()
+
+
+def _sweep(state: WorkState) -> None:
+    """Borra los contenedores que dejó una corrida que terminó de golpe."""
+    try:
+        removed = sweep(state.alive(utc_now()))
+    except SandboxError as exc:
+        _warn(f"Aviso: no pude revisar si quedaron contenedores de otra corrida: {exc}")
+        return
+    if removed:
+        typer.echo(f"Borré {removed} contenedores o redes que quedaron de una corrida anterior.")
 
 
 def _ci_wait(checks: CheckClient, every: int, minutes: int) -> CiWait:
@@ -542,11 +569,55 @@ def _solver(
         commit = update_source(
             source, clone_url(entry.name), entry.base_branch, git_credentials(token)
         )
+        # Al volver sobre su trabajo, el Coder sigue en la misma versión de la base.
+        base = retry.base if retry else commit
         workshop = _Workshop(pinned, ledger, switch, state_dir, instance_id)
-        proposal, _ = workshop.propose("run", entry, found, source, commit, command, timeout, retry)
+        proposal, _ = workshop.propose("run", entry, found, source, base, command, timeout, retry)
         return Solution(proposal, source, entry.base_branch)
 
     return solve
+
+
+def _latest(tokens: TokenCache, config_repo: Path) -> Callable[[Job], tuple[Path, str]]:
+    """La copia del repo de un issue, al día con su rama base."""
+
+    def latest(job: Job) -> tuple[Path, str]:
+        entry = load_pinned(config_repo).config.repo(job.repo.name)
+        source, _ = _connected(entry)
+        token = tokens(entry.name)
+        commit = update_source(
+            source, clone_url(entry.name), entry.base_branch, git_credentials(token)
+        )
+        return source, commit
+
+    return latest
+
+
+def _verifier(
+    config_repo: Path, sink: TraceSink, instance_id: str, timeout: int
+) -> Callable[[Job, str, str], Verification]:
+    """Verifica una propuesta sobre la base actual, sin el modelo: al retomar un PR."""
+
+    def verify(job: Job, commit: str, tree: str) -> Verification:
+        pinned = load_pinned(config_repo)
+        entry = pinned.config.repo(job.repo.name)
+        source, command = _connected(entry)
+        _prepare_docker(entry.stack)
+        progress = _Progress(sink)
+        run = RunContext(
+            sink=progress,
+            clock=utc_now,
+            instance_id=instance_id,
+            config_sha=pinned.sha,
+            run_id=f"check-{uuid.uuid4().hex[:12]}",
+            role="coder",
+            repo=entry.name,
+            issue=job.issue.number,
+        )
+        project = Project(entry.stack, source, commit, entry.name.split("/")[1], timeout * 60)
+        return check(run, project, command, tree, progress.notify)
+
+    return verify
 
 
 _WAIT_FOR_GITHUB: Final = 15 * 60
@@ -793,7 +864,7 @@ class _Workshop:
         timeout: int,
         retry: Retry | None = None,
     ) -> tuple[Proposal, SavedProposal]:
-        """Con `retry`, el Coder corrige su propuesta anterior con el log de la CI."""
+        """Con `retry`, el Coder vuelve sobre su trabajo anterior: lo corrige o lo sigue."""
         config = self.pinned.config
         progress = _Progress(JsonlTraceSink(self.state_dir / "traces", self.instance_id))
         run = RunContext(
@@ -827,7 +898,8 @@ class _Workshop:
                 found.body,
                 f"issue #{found.number}",
                 command,
-                retry.ci_log if retry else "",
+                retry.previous if retry else None,
+                retry.evidence if retry else "",
             ),
             config.routing.roles["coder"].tools,
             progress.notify,
