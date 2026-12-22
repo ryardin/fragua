@@ -33,7 +33,9 @@ def propose(
     task: Task,
     tools: tuple[ToolName, ...],
     notify: Callable[[str], None],
+    start: str | None = None,
 ) -> Outcome:
+    """`start`: propuesta anterior (un árbol de la copia) que el Coder corrige."""
     if not tools:
         raise FraguaError("el rol `coder` no tiene herramientas (`tools`) en routing_rules.yaml")
 
@@ -59,7 +61,7 @@ def propose(
         if reason := baseline.launch_error:
             # Ninguna propuesta podría pasar la verificación: no tiene sentido gastar en el modelo.
             raise FraguaError(cannot_launch(task.test_command, reason, run.repo or "owner/repo"))
-        draft = Draft(project.source, project.commit)
+        draft = Draft(project.source, project.commit, start)
         if not stacks.has_tests(draft.paths()):
             run.emit("repo_without_tests", {"command": task.test_command})
         toolbox = Toolbox(Workbench(draft, sandbox), tools)

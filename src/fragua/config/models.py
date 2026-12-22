@@ -114,6 +114,8 @@ class CoderPolicy(StrictModel):
     """Correcciones después de una verificación fallida."""
     max_steps: Annotated[int, Field(ge=1)] = 60
     """Llamadas al modelo por pedido."""
+    max_pr_retries: Annotated[int, Field(ge=0)] = 2
+    """Correcciones de un PR abierto, cuando falla la CI del repo."""
 
 
 class GlobalPoliciesFile(StrictModel):

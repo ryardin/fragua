@@ -80,7 +80,9 @@ class Workbench:
     _synced: str = field(init=False)
 
     def __post_init__(self) -> None:
-        self._synced = self.draft.tree
+        # El sandbox arranca con la versión original; si la propuesta sigue a una anterior, sus
+        # archivos se copian antes del primer comando.
+        self._synced = self.draft.base
 
     def execute(self, command: str) -> CommandResult:
         self._sync()
