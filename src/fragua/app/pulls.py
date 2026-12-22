@@ -63,6 +63,32 @@ class _PullState(BaseModel):
     merged: bool = False
 
 
+class _BranchPull(BaseModel):
+    state: str
+    merged_at: str | None = None
+
+
+class _Ref(BaseModel):
+    ref: str
+
+
+class _Login(BaseModel):
+    login: str
+
+
+class _Commit(BaseModel):
+    author: _Login | None = None
+
+
+class _Comparison(BaseModel):
+    total_commits: int
+    commits: list[_Commit]
+
+
+AGENT_PREFIX: Final = "agent/"
+"""Las ramas que crea Fragua."""
+
+
 @dataclass(frozen=True)
 class PullClient:
     client: httpx.Client
@@ -147,6 +173,48 @@ class PullClient:
             return PullState.MERGED
         return PullState.OPEN if pull.state == "open" else PullState.CLOSED
 
+    def agent_branches(self, repo: str) -> list[str]:
+        """Las ramas `agent/...` del repo (hasta 100)."""
+        found = self._request(
+            "GET", f"/repos/{repo}/git/matching-refs/heads/{AGENT_PREFIX}?per_page=100", repo
+        )
+        expect(found, HTTPStatus.OK, f"listar las ramas de Fragua en {repo}")
+        refs = parse(TypeAdapter(list[_Ref]), found.content)
+        return [ref.ref.removeprefix("refs/heads/") for ref in refs]
+
+    def pulls_of(self, repo: str, branch: str) -> list[PullState]:
+        """El estado de cada PR que salió de la rama, abierto o no."""
+        owner = repo.split("/")[0]
+        found = self._request(
+            "GET", f"/repos/{repo}/pulls?head={quote(f'{owner}:{branch}')}&state=all", repo
+        )
+        expect(found, HTTPStatus.OK, f"buscar los PRs de {branch}")
+        return [
+            PullState.MERGED
+            if pull.merged_at
+            else PullState.OPEN
+            if pull.state == "open"
+            else PullState.CLOSED
+            for pull in parse(TypeAdapter(list[_BranchPull]), found.content)
+        ]
+
+    def authors(self, repo: str, base: str, branch: str) -> list[str | None] | None:
+        """Quién hizo cada commit de la rama que no está en la base. None si no se sabe."""
+        found = self._request("GET", f"/repos/{repo}/compare/{quote(base)}...{quote(branch)}", repo)
+        if found.status_code == HTTPStatus.NOT_FOUND:
+            return None
+        expect(found, HTTPStatus.OK, f"comparar {branch} con {base}")
+        comparison = parse(TypeAdapter(_Comparison), found.content)
+        if comparison.total_commits != len(comparison.commits):
+            return None
+        return [commit.author.login if commit.author else None for commit in comparison.commits]
+
+    def delete_branch(self, repo: str, branch: str) -> None:
+        deleted = self._request("DELETE", f"/repos/{repo}/git/refs/heads/{quote(branch)}", repo)
+        # 422: ya no estaba.
+        if deleted.status_code != HTTPStatus.UNPROCESSABLE_ENTITY:
+            expect(deleted, HTTPStatus.NO_CONTENT, f"borrar la rama {branch}")
+
     def _point(self, repo: str, branch: str, commit: str) -> None:
         created = self._request(
             "POST", f"/repos/{repo}/git/refs", repo, {"ref": f"refs/heads/{branch}", "sha": commit}
@@ -207,3 +275,18 @@ class RepoWriter:
 
     def pull_state(self, repo: str, number: int) -> PullState:
         return self.pulls.state(repo, number)
+
+    def issue_open(self, repo: str, number: int) -> bool:
+        return self.issues.is_open(repo, number)
+
+    def agent_branches(self, repo: str) -> list[str]:
+        return self.pulls.agent_branches(repo)
+
+    def pulls_of(self, repo: str, branch: str) -> list[PullState]:
+        return self.pulls.pulls_of(repo, branch)
+
+    def authors(self, repo: str, base: str, branch: str) -> list[str | None] | None:
+        return self.pulls.authors(repo, base, branch)
+
+    def delete_branch(self, repo: str, branch: str) -> None:
+        self.pulls.delete_branch(repo, branch)

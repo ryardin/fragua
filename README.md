@@ -176,7 +176,8 @@ El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propue
 - **Consultar no gasta tu cuota de GitHub** cuando no hay cambios.
 - **Si lo detenés con Ctrl+C a mitad de un issue,** Fragua guarda por dónde iba y le pone `paused`. La próxima vez que corras `fragua run`, lo retoma antes que los issues nuevos. Si la terminal se cerró de golpe, lo retoma a los pocos minutos de volver a arrancar.
 - **Al retomar,** el Coder sigue con su cambio a medias. Si ya había un PR, Fragua lo usa en vez de abrir otro: lo pone al día con la rama principal y lo verifica antes de seguir esperando la CI. Si el cambio ya no aplica o deja de pasar los tests, el Coder lo corrige, y eso cuenta como una de las correcciones. Si mientras tanto alguien cerró o integró el PR, Fragua no lo toca.
-- **Al arrancar,** borra los contenedores que haya dejado una corrida que terminó de golpe.
+- **Si el avance guardado quedó viejo** (más de 14 días, o la rama principal tiene más de 20 commits nuevos en los archivos que cambiaba), Fragua lo archiva, lo avisa en el issue y empieza de nuevo desde el issue. `fragua summary` muestra los que archivó en el día. Si alguien cerró el issue mientras tanto, no lo sigue.
+- **Al arrancar,** borra los contenedores que haya dejado una corrida que terminó de golpe y las ramas `agent/...` que ya no sirven: las que no tienen un PR abierto, si todos sus commits son de tu App. También borra el avance guardado de los issues que se cerraron y, a los 30 días, el resto (los archivados, a los 90). Los plazos están en `checkpoints`, en `global_policies.yaml`.
 - `fragua mode set` crea en el repo las labels que usa Fragua: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
 
 ## Dónde queda cada cosa

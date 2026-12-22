@@ -6,9 +6,11 @@ ninguno. Si puede, toma el marcado hace más tiempo: lease, label `in-progress` 
 Mientras trabaja renueva el lease; si algo sale mal, deja el issue a una persona.
 
 Antes que los issues nuevos retoma los que quedaron a medias: los que se pausaron con Ctrl+C
-(label `paused`) y los de una corrida que terminó de golpe, cuando vence su lease.
+(label `paused`) y los de una corrida que terminó de golpe, cuando vence su lease. Si alguien
+cerró el issue mientras tanto, no lo sigue.
 """
 
+import signal
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -27,7 +29,16 @@ from fragua.modes.kill_switch import KillSwitchActive
 from fragua.obs.trace import RunContext
 from fragua.sandbox import owned_by
 from fragua.state.labels import Status
-from fragua.state.store import Checkpoint, Item, Key, Lease, LeaseLost, WorkState, fenced
+from fragua.state.store import (
+    Archived,
+    Checkpoint,
+    Item,
+    Key,
+    Lease,
+    LeaseLost,
+    WorkState,
+    fenced,
+)
 
 LEASE_TTL: Final = timedelta(minutes=3)
 """Corto: si la corrida termina de golpe, el issue se retoma a los pocos minutos."""
@@ -61,6 +72,8 @@ class GitHubWriter(Protocol):
     ) -> PullRequest: ...
 
     def pull_state(self, repo: str, number: int) -> PullState: ...
+
+    def issue_open(self, repo: str, number: int) -> bool: ...
 
 
 class NotWriting(FraguaError):
@@ -132,9 +145,20 @@ class GuardedIssue:
     def pull_state(self, number: int) -> PullState:
         return self.writer.pull_state(self.repo, number)
 
+    def is_open(self) -> bool:
+        return self.writer.issue_open(self.repo, self.number)
+
     def keep(self, data: dict[str, JsonValue]) -> None:
         """Guarda el checkpoint: por dónde va el trabajo, para retomarlo si Fragua se detiene."""
         self.state.keep(self.lease, data, self.clock())
+
+    def archive(self, reason: str) -> Archived | None:
+        """Aparta el checkpoint: el trabajo vuelve a empezar desde el issue."""
+        return self.state.archive(self.lease, reason, self.clock())
+
+    def forget(self) -> None:
+        """Borra el checkpoint: el issue ya no se va a retomar."""
+        self.state.forget(self.lease.key, self.clock(), self.lease)
 
     def save(self, status: Status, data: dict[str, JsonValue]) -> Item:
         key = self.lease.key
@@ -199,6 +223,7 @@ FAILED: Final = (
     "persona. El detalle quedó en la terminal donde corre `fragua run`."
 )
 PAUSED: Final = "Guardé por dónde iba {issue}: lo retomo la próxima vez que corras `fragua run`."
+CLOSED: Final = "{issue} se cerró mientras Fragua estaba detenida: no lo sigo."
 
 
 @contextmanager
@@ -231,6 +256,20 @@ def renewing(
     finally:
         stop.set()
         thread.join()
+
+
+@contextmanager
+def shielded() -> Generator[None]:
+    """Otro Ctrl+C no corta a la mitad lo que deja el issue en orden: se ignora mientras dura."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 @dataclass(frozen=True)
@@ -292,6 +331,9 @@ class Taker:
                     # Un checkpoint de otra vez que se trabajó el issue no sirve para esta.
                     issue.keep({})
                     self.state.first_time(marking.event_id, self.clock())
+                elif not issue.is_open():
+                    self._closed(issue, run, unfinished)
+                    return True
                 else:
                     if unfinished.state == Status.PAUSED:
                         issue.move(Status.PAUSED, Status.IN_PROGRESS)
@@ -312,18 +354,27 @@ class Taker:
             self.state.release(lease)
         return True
 
+    def _closed(self, issue: GuardedIssue, run: RunContext, item: Item) -> None:
+        """Alguien cerró el issue que quedó a medias: se termina sin seguir el trabajo."""
+        run.emit("issue_closed", {"state": item.state})
+        issue.move(Status(item.state), Status.DONE)
+        issue.save(Status.DONE, {**item.data, "reason": "closed"})
+        issue.forget()
+        self.notify(CLOSED.format(issue=f"{issue.repo}#{issue.number}"))
+
     def _pause(self, issue: GuardedIssue, run: RunContext) -> None:
         """Ctrl+C: el issue queda en `paused` con su checkpoint, para retomarlo al volver."""
         item = self.state.item(issue.lease.key)
         if item is None or item.state != Status.IN_PROGRESS:
             return
         run.emit("work_paused", {})
-        try:
-            issue.move(Status.IN_PROGRESS, Status.PAUSED)
-        except FraguaError as exc:
-            # Sin la label igual se retoma: lo que manda es el estado guardado.
-            self.notify(f"No pude poner la label `paused`: {exc}")
-        issue.save(Status.PAUSED, dict(item.data))
+        with shielded():
+            # Primero el estado guardado: es lo que manda al retomar.
+            issue.save(Status.PAUSED, dict(item.data))
+            try:
+                issue.move(Status.IN_PROGRESS, Status.PAUSED)
+            except FraguaError as exc:
+                self.notify(f"No pude poner la label `paused`: {exc}")
         self.notify(PAUSED.format(issue=f"{issue.repo}#{issue.number}"))
 
     def _hand_over(self, issue: GuardedIssue, run: RunContext, error: FraguaError) -> None:

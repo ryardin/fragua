@@ -1,5 +1,6 @@
 """Checkpoints, Ctrl+C y retomar el trabajo que quedó a medias."""
 
+import signal
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from fragua import sandbox
 from fragua.app.checks import CiRun
 from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient, Marking
-from fragua.app.pulls import PullClient, PullState, RepoWriter
+from fragua.app.pulls import PullClient, PullRequest, PullState, RepoWriter
 from fragua.app.tokens import TokenCache
 from fragua.cli import main as cli
 from fragua.coder.agent import Attempt, NewTests, Outcome, Previous, Status
@@ -29,11 +30,16 @@ from fragua.gitio import git
 from fragua.home import Home
 from fragua.obs.trace import RunContext
 from fragua.proposals import Proposal
-from fragua.run import LEASE_TTL, PAUSED, Job, Runner, marking_of
+from fragua.run import CLOSED, LEASE_TTL, PAUSED, Job, Runner, marking_of, shielded
 from fragua.sandbox import SandboxError
 from fragua.state.labels import Status as Label
 from fragua.state.store import Checkpoint, Item, Key, StaleFencingToken, WorkState
 from fragua.work import (
+    ARCHIVED,
+    ARCHIVED_LOCAL,
+    ARCHIVED_MOVED,
+    ARCHIVED_OLD,
+    ARCHIVED_PULL,
     CI_PASSED,
     OPENED,
     PULL_CLOSED,
@@ -43,11 +49,13 @@ from fragua.work import (
     STALE_NO_RETRIES,
     STALE_NOT_FIXED,
     UPDATE,
+    UPDATED,
     Coding,
     Phase,
     Retry,
     Saved,
     Solution,
+    changed_since,
     patch,
     rebase,
     tree_of,
@@ -321,6 +329,43 @@ def test_ctrl_c_pauses_the_issue_and_frees_it(setup: Setup, tmp_path: Path) -> N
     assert worker.owners == [(*sandbox.labels(), "--label", f"{sandbox.OWNER_LABEL}=esta")]
 
 
+@pytest.mark.scenario("RUN-003-S1")
+def test_a_second_ctrl_c_does_not_cut_the_pause_in_half(setup: Setup, tmp_path: Path) -> None:
+    class Impatient(FakeWriter):
+        def move(self, repo: str, number: int, current: Label, target: Label) -> None:
+            if target is Label.PAUSED:
+                # La persona aprieta Ctrl+C otra vez mientras Fragua cambia las labels.
+                signal.raise_signal(signal.SIGINT)
+            super().move(repo, number, current, target)
+
+    setup.writer = Impatient()
+    config = config_with(tmp_path, Mode.NORMAL)
+    with pytest.raises(KeyboardInterrupt):
+        setup.taker(config, worker=Stops())(marking(7), config.repo(REPO))
+    assert setup.writer.calls[-1] == "in-progress->paused"
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert item.state == "paused"
+    assert setup.messages[-1] == PAUSED.format(issue=f"{REPO}#7")
+    # Después, Ctrl+C vuelve a detener Fragua.
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_outside_the_main_thread_the_pause_is_not_shielded() -> None:
+    import threading
+
+    seen: list[object] = []
+
+    def pause() -> None:
+        with shielded():
+            seen.append(signal.getsignal(signal.SIGINT))
+
+    thread = threading.Thread(target=pause)
+    thread.start()
+    thread.join()
+    assert seen == [signal.default_int_handler]
+
+
 def test_ctrl_c_after_the_work_ended_changes_nothing(setup: Setup, tmp_path: Path) -> None:
     config = config_with(tmp_path, Mode.NORMAL)
 
@@ -540,7 +585,9 @@ class Bench:
     waited: list[str] = field(default_factory=list[str])
     ci: list[CiRun] = field(default_factory=list[CiRun])
 
-    def coding(self, messages: list[str], max_retries: int = 2) -> Coding:
+    def coding(
+        self, messages: list[str], max_retries: int = 2, max_base_commits: int = 20
+    ) -> Coding:
         def solve(job: Job, retry: Retry | None) -> Solution:
             self.asked.append(retry)
             return self.solutions.pop(0)
@@ -561,6 +608,8 @@ class Bench:
             max_retries,
             lambda job: (self.history.repo, self.head),
             verify,
+            timedelta(days=14),
+            max_base_commits,
         )
 
 
@@ -583,12 +632,19 @@ def pull_checkpoint(history: History, retries: int = 0) -> dict[str, object]:
     return saved.model_dump(mode="json")
 
 
-def resumed(setup: Setup, tmp_path: Path, bench: Bench, data: dict[str, object]) -> Coding:
+def resumed(
+    setup: Setup,
+    tmp_path: Path,
+    bench: Bench,
+    data: dict[str, object],
+    after: timedelta = LEASE_TTL,
+    max_base_commits: int = 20,
+) -> Coding:
     config = config_with(tmp_path, Mode.NORMAL)
     crashed(setup.state, setup.clock, "in-progress", data)
-    setup.clock.advance(LEASE_TTL)
+    setup.clock.advance(after)
     item = setup.state.unfinished(setup.clock.now)[0]
-    worker = bench.coding(setup.messages)
+    worker = bench.coding(setup.messages, max_base_commits=max_base_commits)
     assert setup.taker(config, worker=worker).resume(item, config.repo(REPO))
     return worker
 
@@ -729,6 +785,8 @@ def test_a_pr_closed_while_fragua_was_stopped_is_not_touched(
     item = setup.state.item(KEY)
     assert item is not None
     assert (item.state, item.data["reason"]) == (label, reason)
+    # Integrado, ya no se va a retomar; cerrado, el issue sigue abierto para una persona.
+    assert (setup.state.checkpoint(KEY) is None) is (state is PullState.MERGED)
 
 
 @pytest.mark.parametrize("data", [{}, {"phase": "pull", "version": 9}, {"phase": "nada"}])
@@ -932,3 +990,129 @@ def test_run_resumes_unfinished_work_when_it_starts(
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "Retomo org/tienda#7: Sumar el descuento" in result.output
     assert "Tomé" not in result.output
+
+
+# Checkpoints viejos y trabajo que ya no se sigue
+
+
+@pytest.mark.parametrize("status", ["paused", "in-progress"])
+@pytest.mark.scenario("CHK-004-S1")
+def test_an_issue_closed_while_fragua_was_stopped_is_not_resumed(
+    setup: Setup, tmp_path: Path, status: str
+) -> None:
+    config = config_with(tmp_path, Mode.NORMAL)
+    crashed(setup.state, setup.clock, status, {"phase": "coding"})
+    setup.clock.advance(LEASE_TTL)
+    setup.writer.open = False
+    item = setup.state.unfinished(setup.clock.now)[0]
+    worker = Resumes()
+    assert setup.taker(config, worker=worker).resume(item, config.repo(REPO))
+    assert worker.seen == []
+    assert setup.writer.calls == ["labels", f"{status}->done"]
+    found = setup.state.item(KEY)
+    assert found is not None
+    assert (found.state, found.data["reason"], found.data["title"]) == (
+        "done",
+        "closed",
+        "Sumar el descuento",
+    )
+    assert setup.state.checkpoint(KEY) is None
+    assert setup.messages[-1] == CLOSED.format(issue=f"{REPO}#7")
+    assert setup.state.unfinished(setup.clock.now) == []
+
+
+@pytest.mark.scenario("CHK-003-S1")
+def test_a_pr_checkpoint_of_twenty_days_is_archived_and_the_issue_starts_over(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    bench = Bench(history, history.ahead, [solved_on(history, history.ahead, history.proposal)])
+    resumed(setup, tmp_path, bench, pull_checkpoint(history), after=timedelta(days=20))
+    # Antes de archivar se mira el PR: si se integró, no hay nada que rehacer.
+    assert setup.writer.calls[1] == "estado del PR #12"
+    why = ARCHIVED_OLD.format(days=20)
+    link = ARCHIVED_PULL.format(url=f"https://github.com/{REPO}/pull/12")
+    assert setup.writer.calls[2] == f"comentario: {ARCHIVED.format(why=why)}{link}"
+    # Empieza desde el issue, sin verificar ni rebasar lo viejo.
+    assert bench.asked == [None]
+    assert bench.verified == []
+    assert setup.writer.calls[3].startswith(f"commit en {BRANCH}: Sumar el descuento (#7)")
+    [archived] = setup.state.archived(setup.clock.now)
+    assert (archived.reason, archived.data["pull"]) == ("old", 12)
+    assert [e.data for e in setup.sink.events if e.event == "checkpoint_archived"] == [
+        {"reason": "old", "phase": "pull"}
+    ]
+    # El checkpoint nuevo es el del trabajo nuevo.
+    assert saved(setup).retries == 0
+    assert setup.writer.calls[-1] == "in-progress->needs-human-approval"
+
+
+def test_a_checkpoint_of_two_weeks_is_still_resumed(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    bench = Bench(history, history.base)
+    resumed(setup, tmp_path, bench, pull_checkpoint(history), after=timedelta(days=14))
+    assert setup.state.archived(setup.clock.now - timedelta(days=30)) == []
+    assert bench.verified == [(history.base, history.proposal)]
+
+
+def test_an_old_unfinished_change_is_archived_on_this_machine(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    bench = Bench(history, history.base, [solved_on(history, history.base, history.proposal)])
+    resumed(setup, tmp_path, bench, coding_checkpoint(history), after=timedelta(days=15))
+    why = ARCHIVED_OLD.format(days=15)
+    assert setup.writer.calls[1] == f"comentario: {ARCHIVED.format(why=why)}{ARCHIVED_LOCAL}"
+    assert bench.asked == [None]
+    assert f"archivé el avance guardado ({why})" in setup.messages[1]
+
+
+@pytest.mark.parametrize(("head", "archived"), [("ahead", False), ("clash", True)])
+def test_a_checkpoint_is_archived_when_the_base_moved_over_its_files(
+    setup: Setup, tmp_path: Path, history: History, head: str, archived: bool
+) -> None:
+    commit = getattr(history, head)
+    solution = solved_on(history, commit, history.on(commit, {"app.py": "a = 5\nb = 2\n"}))
+    bench = Bench(history, commit, [solution])
+    resumed(setup, tmp_path, bench, coding_checkpoint(history), max_base_commits=0)
+    found = setup.state.archived(setup.clock.now)
+    assert bool(found) is archived
+    if archived:
+        why = ARCHIVED_MOVED.format(branch="main", count=1)
+        assert setup.writer.calls[1] == f"comentario: {ARCHIVED.format(why=why)}{ARCHIVED_LOCAL}"
+        assert found[0].reason == "moved"
+        assert bench.asked == [None]
+    else:
+        [retry] = bench.asked
+        assert retry is not None
+        assert retry.previous is Previous.PAUSED
+
+
+def test_a_pr_restarted_from_the_issue_updates_the_same_pr(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    class Reused(FakeWriter):
+        def open_draft(
+            self, repo: str, branch: str, base: str, title: str, body: str
+        ) -> PullRequest:
+            super().open_draft(repo, branch, base, title, body)
+            return PullRequest(12, f"https://github.com/{repo}/pull/12", True, reused=True)
+
+    setup.writer = Reused()
+    bench = Bench(history, history.base, [solved_on(history, history.base, history.proposal)])
+    resumed(setup, tmp_path, bench, pull_checkpoint(history), after=timedelta(days=20))
+    assert setup.writer.calls[-2].startswith(f"comentario: {UPDATED.format(number=12)}")
+
+
+def test_how_much_the_base_moved_over_the_proposal(history: History) -> None:
+    diff = patch(history.repo, history.tree(history.base), history.proposal)
+    base, proposal = history.base, history.proposal
+    assert changed_since(history.repo, base, base, proposal, diff) == 0
+    assert changed_since(history.repo, base, history.ahead, proposal, diff) == 0
+    assert changed_since(history.repo, base, history.clash, proposal, diff) == 1
+    # Sin el árbol de la propuesta, se rearma con el diff.
+    assert changed_since(history.repo, base, history.clash, "0" * 40, diff) == 1
+    assert changed_since(history.repo, base, history.clash, "0" * 40, "no es un diff") == 0
+    assert changed_since(history.repo, "f" * 40, history.clash, proposal, diff) == 0
+    # Una propuesta que no cambia nada no tiene archivos que mirar.
+    empty = history.tree(base)
+    assert changed_since(history.repo, base, history.clash, empty, "") == 0

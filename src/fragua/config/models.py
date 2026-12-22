@@ -118,11 +118,23 @@ class CoderPolicy(StrictModel):
     """Correcciones de un PR abierto, cuando falla la CI del repo."""
 
 
+class CheckpointPolicy(StrictModel):
+    """Cuánto vale por dónde iba el trabajo de un issue que quedó a medias."""
+
+    max_age_days: Annotated[int, Field(ge=1)] = 14
+    """Más viejo que esto, se archiva y el issue empieza de nuevo."""
+    max_base_commits: Annotated[int, Field(ge=1)] = 20
+    """Commits nuevos de la base sobre los archivos del cambio, desde que se guardó."""
+    purge_days: Annotated[int, Field(ge=1)] = 30
+    archived_purge_days: Annotated[int, Field(ge=1)] = 90
+
+
 class GlobalPoliciesFile(StrictModel):
     schema_version: int
     budget: BudgetPolicy
     evals: EvalPolicy
     coder: CoderPolicy = CoderPolicy()
+    checkpoints: CheckpointPolicy = CheckpointPolicy()
 
 
 class Endpoint(StrictModel):

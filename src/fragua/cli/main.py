@@ -12,6 +12,8 @@ import webbrowser
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from datetime import time as dt_time
 from decimal import Decimal
 from enum import StrEnum
 from importlib.metadata import version
@@ -118,6 +120,7 @@ from fragua.sandbox import (
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.state.store import WorkState
+from fragua.tidy import Tidy, describe
 from fragua.work import Coding, NoBudget, Retry, Solution
 from fragua.workspace import open_workspace
 
@@ -484,6 +487,8 @@ def run_forever(
                     pinned.config.policies.coder.max_pr_retries,
                     _latest(tokens, config_repo),
                     _verifier(config_repo, sink, instance_id, timeout),
+                    timedelta(days=pinned.config.policies.checkpoints.max_age_days),
+                    pinned.config.policies.checkpoints.max_base_commits,
                 ),
                 new_run,
                 utc_now,
@@ -502,6 +507,19 @@ def run_forever(
             lambda item, repo: taker().resume(item, repo),
         )
         _sweep(state)
+        _tidy(
+            Tidy(
+                state,
+                RepoWriter(IssueClient(client, tokens), PullClient(client, tokens)),
+                guard(),
+                new_run,
+                utc_now,
+                f"{instance_id}-{uuid.uuid4().hex[:8]}",
+                f"{credentials.slug}[bot]",
+                pinned.config.policies.checkpoints,
+            ),
+            [r for r in pinned.config.repos.repos if r.mode is Mode.NORMAL],
+        )
         watched: tuple[str, ...] = ()
         try:
             while True:
@@ -539,6 +557,17 @@ def _sweep(state: WorkState) -> None:
         return
     if removed:
         typer.echo(f"Borré {removed} contenedores o redes que quedaron de una corrida anterior.")
+
+
+def _tidy(tidy: Tidy, repos: list[RepoEntry]) -> None:
+    """Borra los checkpoints y las ramas de Fragua que ya no sirven."""
+    try:
+        done = tidy(repos)
+    except FraguaError as exc:
+        _warn(f"Aviso: no pude limpiar lo que dejaron otras corridas: {exc}")
+        return
+    for line in describe(done):
+        typer.echo(line)
 
 
 def _ci_wait(checks: CheckClient, every: int, minutes: int) -> CiWait:
@@ -1313,6 +1342,13 @@ def summary(*, config_repo: ConfigRepo, config_ref: ConfigRef = None, state_dir:
     typer.echo(f"Costo del {today}: {sum(costs.values(), Decimal(0)):.4f} USD")
     for instance, cost in sorted(costs.items()):
         typer.echo(f"  {instance}: {cost:.4f} USD")
+    start = datetime.combine(today, dt_time(), zone)
+    for archived in WorkState(state_dir / "work.db").archived(start):
+        why = "era viejo" if archived.reason == "old" else "la base cambió mucho"
+        typer.echo(
+            f"Archivé el avance de {archived.key.repo}#{archived.key.issue} ({why}): "
+            "volvió a empezar desde el issue."
+        )
     last_drill = State(state_dir).drills.last_success()
     if notice := overdue_notice(last_drill, now, config.modes.drill_max_age_days):
         typer.echo(f"AVISO: {notice}")
