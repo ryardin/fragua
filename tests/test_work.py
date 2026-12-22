@@ -100,6 +100,8 @@ def proposal_repo(tmp_path: Path) -> tuple[Path, str, str]:
     """Copia con una versión base y un árbol propuesto: cambia, agrega, borra y hace ejecutable."""
     repo = tmp_path / "repo"
     init_repo(repo)
+    # El modo ejecutable sale del índice, igual en Windows y en Linux.
+    git(repo, "config", "core.filemode", "false")
     (repo / "app.py").write_bytes(b"print(1)\n")
     (repo / "viejo.py").write_bytes(b"x = 1\n")
     (repo / "run.sh").write_bytes(b"echo\n")
