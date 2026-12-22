@@ -26,3 +26,10 @@ coder:
   max_retries: 2 # correcciones después de una verificación fallida
   max_steps: 60 # llamadas al modelo por pedido
   max_pr_retries: 2 # correcciones de un PR abierto, cuando falla la CI del repo
+
+# Por dónde iba el trabajo de un issue que quedó a medias (Ctrl+C o un corte).
+checkpoints:
+  max_age_days: 14 # más viejo, se archiva y el issue empieza de nuevo
+  max_base_commits: 20 # o si la rama base tiene más commits nuevos sobre los archivos del cambio
+  purge_days: 30 # se borra a los 30 días, o antes si el issue se cierra
+  archived_purge_days: 90 # los archivados, a los 90

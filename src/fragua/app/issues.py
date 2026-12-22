@@ -38,6 +38,10 @@ class _Issue(BaseModel):
     pull_request: dict[str, object] | None = None
 
 
+class _IssueState(BaseModel):
+    state: str
+
+
 class _Actor(BaseModel):
     login: str
 
@@ -156,6 +160,13 @@ class IssueClient:
         # 404: alguien ya la sacó.
         if removed.status_code != HTTPStatus.NOT_FOUND:
             expect(removed, HTTPStatus.OK, f"sacar la label {current} de {repo}#{number}")
+
+    def is_open(self, repo: str, number: int) -> bool:
+        response = self._send(
+            "GET", f"/repos/{repo}/issues/{number}", api_headers(self.token(repo))
+        )
+        expect(response, HTTPStatus.OK, f"leer {repo}#{number}")
+        return parse(TypeAdapter(_IssueState), response.content).state == "open"
 
     def comment(self, repo: str, number: int, body: str) -> None:
         response = self._send(

@@ -7,7 +7,8 @@ Vive en SQLite, en la carpeta de estado del usuario. Cada operación es una tran
 - **Fencing token:** cada adquisición recibe un número mayor que todos los anteriores de ese
   issue. Una corrida con un número viejo ya no puede escribir, aunque crea que sigue siendo dueña.
 - **Versión:** cada cambio de estado indica qué versión leyó; si otro escribió antes, falla.
-- **Checkpoint:** por dónde iba el trabajo de un issue, para retomarlo si Fragua se detiene.
+- **Checkpoint:** por dónde iba el trabajo de un issue, para retomarlo si Fragua se detiene. Si
+  quedó viejo se archiva; se borra cuando el issue se cierra o pasa el plazo.
 """
 
 import json
@@ -24,7 +25,7 @@ from pydantic import JsonValue
 from fragua.errors import FraguaError
 from fragua.obs.trace import RunContext
 
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 _SCHEMA: Final = """
 CREATE TABLE IF NOT EXISTS leases (
     repo TEXT NOT NULL,
@@ -59,6 +60,15 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     data TEXT NOT NULL,
     saved_at TEXT NOT NULL,
     PRIMARY KEY (repo, issue)
+);
+CREATE TABLE IF NOT EXISTS archived (
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    saved_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (repo, issue, archived_at)
 );
 """
 
@@ -112,6 +122,15 @@ class Checkpoint:
     key: Key
     data: Mapping[str, JsonValue]
     saved_at: datetime
+
+
+@dataclass(frozen=True)
+class Archived:
+    key: Key
+    data: Mapping[str, JsonValue]
+    saved_at: datetime
+    archived_at: datetime
+    reason: str
 
 
 UNFINISHED: Final = ("in-progress", "paused")
@@ -302,6 +321,110 @@ class WorkState:
         if row is None:
             return None
         return Checkpoint(key, json.loads(row[0]), datetime.fromisoformat(row[1]))
+
+    def checkpoints(self) -> list[Checkpoint]:
+        """Los checkpoints con algo guardado."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT repo, issue, data, saved_at FROM checkpoints WHERE data != '{}' "
+                "ORDER BY repo, issue"
+            ).fetchall()
+        return [
+            Checkpoint(Key(repo, issue), json.loads(data), datetime.fromisoformat(saved))
+            for repo, issue, data, saved in rows
+        ]
+
+    def archive(self, lease: Lease, reason: str, now: datetime) -> Archived | None:
+        """Aparta el checkpoint del issue: ya no se retoma, pero queda a la vista un tiempo."""
+        key = lease.key
+        with self._transaction() as db:
+            self._check(db, lease, now)
+            row = db.execute(
+                "SELECT data, saved_at FROM checkpoints WHERE repo = ? AND issue = ?",
+                (key.repo, key.issue),
+            ).fetchone()
+            if row is None or row[0] == "{}":
+                return None
+            db.execute(
+                "INSERT OR REPLACE INTO archived VALUES (?, ?, ?, ?, ?, ?)",
+                (key.repo, key.issue, row[0], row[1], now.isoformat(), reason),
+            )
+            db.execute(
+                "DELETE FROM checkpoints WHERE repo = ? AND issue = ?", (key.repo, key.issue)
+            )
+        return Archived(key, json.loads(row[0]), datetime.fromisoformat(row[1]), now, reason)
+
+    def archived(self, since: datetime) -> list[Archived]:
+        """Los checkpoints archivados desde `since`, el más viejo primero."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT repo, issue, data, saved_at, archived_at, reason FROM archived "
+                "ORDER BY archived_at, repo, issue"
+            ).fetchall()
+        found = [
+            Archived(
+                Key(repo, issue),
+                json.loads(data),
+                datetime.fromisoformat(saved),
+                datetime.fromisoformat(at),
+                reason,
+            )
+            for repo, issue, data, saved, at, reason in rows
+        ]
+        return [entry for entry in found if entry.archived_at >= since]
+
+    def forget(self, key: Key, now: datetime, lease: Lease | None = None) -> bool:
+        """Borra el checkpoint de un issue que ya no se va a retomar.
+
+        Sin `lease`, solo si nadie trabaja el issue; con él, solo si la corrida sigue siendo dueña.
+        """
+        with self._transaction() as db:
+            if lease is not None:
+                self._check(db, lease, now)
+            elif self._held(db, key, now):
+                return False
+            return (
+                db.execute(
+                    "DELETE FROM checkpoints WHERE repo = ? AND issue = ?", (key.repo, key.issue)
+                ).rowcount
+                == 1
+            )
+
+    def purge(self, now: datetime, days: timedelta, archived_days: timedelta) -> int:
+        """Borra los checkpoints viejos y los archivados más viejos todavía.
+
+        No toca los de issues a medias: esos se archivan al retomarlos, con un aviso en el issue.
+        """
+        removed = 0
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT checkpoints.repo, checkpoints.issue, saved_at, state FROM checkpoints "
+                "LEFT JOIN items "
+                "ON items.repo = checkpoints.repo AND items.issue = checkpoints.issue"
+            ).fetchall()
+            for repo, issue, saved, state in rows:
+                key = Key(repo, issue)
+                if datetime.fromisoformat(saved) > now - days or state in UNFINISHED:
+                    continue
+                if self._held(db, key, now):
+                    continue
+                db.execute("DELETE FROM checkpoints WHERE repo = ? AND issue = ?", (repo, issue))
+                removed += 1
+            old = db.execute("SELECT repo, issue, archived_at FROM archived").fetchall()
+            for repo, issue, at in old:
+                if datetime.fromisoformat(at) <= now - archived_days:
+                    db.execute(
+                        "DELETE FROM archived WHERE repo = ? AND issue = ? AND archived_at = ?",
+                        (repo, issue, at),
+                    )
+                    removed += 1
+        return removed
+
+    def _held(self, db: sqlite3.Connection, key: Key, now: datetime) -> bool:
+        row = db.execute(
+            "SELECT expires_at FROM leases WHERE repo = ? AND issue = ?", (key.repo, key.issue)
+        ).fetchone()
+        return row is not None and datetime.fromisoformat(row[0]) > now
 
     # Eventos de GitHub
 

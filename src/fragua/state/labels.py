@@ -23,7 +23,7 @@ TRANSITIONS: Final[dict[Status, frozenset[Status]]] = {
     Status.IN_PROGRESS: frozenset(
         {Status.NEEDS_HUMAN_APPROVAL, Status.NEEDS_HUMAN_DECISION, Status.PAUSED, Status.DONE}
     ),
-    Status.PAUSED: frozenset({Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION}),
+    Status.PAUSED: frozenset({Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION, Status.DONE}),
     Status.NEEDS_HUMAN_DECISION: frozenset({Status.READY_FOR_DEV, Status.DONE}),
     Status.NEEDS_HUMAN_APPROVAL: frozenset({Status.IN_PROGRESS, Status.DONE}),
     Status.DONE: frozenset(),

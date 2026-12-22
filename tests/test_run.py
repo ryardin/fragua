@@ -365,6 +365,7 @@ class FakeWriter:
     commits: int = 0
     pull: PullState = PullState.OPEN
     fail_on: str = ""
+    open: bool = True
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
@@ -401,6 +402,9 @@ class FakeWriter:
     def pull_state(self, repo: str, number: int) -> PullState:
         self.calls.append(f"estado del PR #{number}")
         return self.pull
+
+    def issue_open(self, repo: str, number: int) -> bool:
+        return self.open
 
 
 @dataclass
@@ -571,6 +575,8 @@ def run_api() -> FakeApi:
     api.on("DELETE", f"{ISSUES}/7/labels/ready-for-dev", httpx.Response(200, json=[]))
     api.on("DELETE", f"{ISSUES}/7/labels/in-progress", httpx.Response(200, json=[]))
     api.on("POST", f"{ISSUES}/7/comments", httpx.Response(201))
+    api.on("GET", f"{ISSUES}/7", httpx.Response(200, json={"state": "open"}))
+    api.on("GET", "/repos/org/tienda/git/matching-refs/heads/agent/", httpx.Response(200, json=[]))
     return api
 
 

@@ -13,6 +13,8 @@ veces; cada corrección es un commit nuevo en el PR.
 Después de cada paso queda un checkpoint. Si Fragua se detiene, al volver retoma desde ahí: el
 Coder sigue con su cambio a medias, o el PR se pone al día con la base y se verifica de nuevo
 antes de seguir. Si ya no aplica o no pasa la verificación, el Coder lo corrige como con la CI.
+Si el checkpoint es muy viejo, o la base cambió mucho donde toca la propuesta, se archiva y el
+trabajo empieza de nuevo desde el issue.
 """
 
 import re
@@ -20,6 +22,7 @@ import tempfile
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Literal
@@ -182,6 +185,19 @@ STALE_NO_BUDGET: Final = (
     "El repo cambió mientras Fragua estaba detenida y se agotó el presupuesto de este issue antes "
     "de rehacer la propuesta. Lo deja para que decida una persona."
 )
+ARCHIVED: Final = (
+    "Fragua archivó el avance que había guardado de este issue: {why}. "
+    "Empieza de nuevo desde el issue."
+)
+ARCHIVED_OLD: Final = "tenía {days} días (`checkpoints.max_age_days`)"
+ARCHIVED_MOVED: Final = (
+    "desde entonces `{branch}` tiene {count} commits nuevos en los archivos que cambiaba "
+    "(`checkpoints.max_base_commits`)"
+)
+ARCHIVED_PULL: Final = " La propuesta anterior queda en el historial del PR: {url}"
+ARCHIVED_LOCAL: Final = (
+    " Lo archivado queda en la máquina donde corre Fragua: aparece en `fragua summary`."
+)
 _IDENTITY: Final = {
     "GIT_AUTHOR_NAME": "Fragua",
     "GIT_AUTHOR_EMAIL": "fragua@localhost",
@@ -259,6 +275,23 @@ def _applied(source: Path, base: str, diff: str) -> str | None:
         return git(source, "write-tree", env=env).strip()
 
 
+def _proposal_tree(source: Path, base: str, tree: str, diff: str) -> str | None:
+    return tree if _exists(source, f"{tree}^{{tree}}") else _applied(source, base, diff)
+
+
+def changed_since(source: Path, base: str, head: str, tree: str, diff: str) -> int:
+    """Commits de la base, desde `base` hasta `head`, que tocan los archivos de la propuesta."""
+    if not _exists(source, f"{base}^{{commit}}"):
+        return 0
+    found = _proposal_tree(source, base, tree, diff)
+    if found is None:
+        return 0
+    files = git(source, "diff", "--name-only", "-z", "--no-renames", base, found).split("\0")[:-1]
+    if not files:
+        return 0
+    return int(git(source, "rev-list", "--count", f"{base}..{head}", "--", *files))
+
+
 def rebase(source: Path, old: str, new: str, tree: str, diff: str) -> str | None:
     """La propuesta hecha sobre `old`, aplicada sobre `new`. None si hay conflictos.
 
@@ -266,7 +299,7 @@ def rebase(source: Path, old: str, new: str, tree: str, diff: str) -> str | None
     """
     if not _exists(source, f"{old}^{{commit}}"):
         return None
-    found = tree if _exists(source, f"{tree}^{{tree}}") else _applied(source, old, diff)
+    found = _proposal_tree(source, old, tree, diff)
     if found is None or old == new:
         return found
     proposal = git(source, "commit-tree", found, "-p", old, "-m", "propuesta", env=_IDENTITY)
@@ -365,6 +398,10 @@ class Coding:
     """Actualiza la copia del repo: dónde está y el commit actual de la base."""
     verify: Callable[[Job, str, str], Verification] = _unavailable  # pyright: ignore[reportAssignmentType]
     """Verifica una propuesta (un árbol) sobre un commit de la base, sin el modelo."""
+    max_age: timedelta = timedelta(days=14)
+    """Un checkpoint más viejo se archiva."""
+    max_base_commits: int = 20
+    """También si la base tiene más commits nuevos que estos en los archivos de la propuesta."""
 
     def work(self, job: Job) -> None:
         self._start(job, None)
@@ -372,12 +409,24 @@ class Coding:
     def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
         saved = _load(checkpoint)
         where = f"{job.repo.name}#{job.issue.number}"
-        if saved is None:
+        if saved is None or checkpoint is None:
             self.notify(f"{where}: no había avance guardado; empiezo desde el issue.")
             self._start(job, None)
             return
-        if saved.phase is Phase.CODING:
-            source, head = self.latest(job)
+        state = _Pull.of(saved) if saved.phase is Phase.PULL else None
+        if state is not None and self._pull_ended(job, state):
+            return
+        age = job.issue.clock() - checkpoint.saved_at
+        if age > self.max_age:
+            self._archive(job, saved, "old", ARCHIVED_OLD.format(days=age.days))
+            return
+        source, head = self.latest(job)
+        count = changed_since(source, saved.base, head, saved.tree, saved.diff)
+        if count > self.max_base_commits:
+            why = ARCHIVED_MOVED.format(branch=saved.base_branch, count=count)
+            self._archive(job, saved, "moved", why)
+            return
+        if state is None:
             tree = rebase(source, saved.base, head, saved.tree, saved.diff)
             self.notify(f"{where}: el Coder sigue desde donde quedó…")
             if tree is None:
@@ -385,26 +434,44 @@ class Coding:
             else:
                 self._start(job, Retry(head, tree, Previous.PAUSED))
             return
-        state = _Pull.of(saved)
+        self.notify(f"{where}: retomo el PR #{state.number}…")
+        if self._catch_up(job, state, source, head):
+            self._follow(job, state, rerun=True)
+
+    def _pull_ended(self, job: Job, state: _Pull) -> bool:
+        """El PR se integró o se cerró mientras Fragua estaba detenida: ya no se sigue."""
         issue = job.issue
+        where = f"{job.repo.name}#{issue.number}"
         match issue.pull_state(state.number):
             case PullState.MERGED:
                 issue.comment(PULL_MERGED.format(number=state.number))
                 issue.move(Status.IN_PROGRESS, Status.DONE)
                 issue.save(Status.DONE, {**state.record(None), "reason": "merged"})
+                issue.forget()
                 self.notify(f"{where}: el PR #{state.number} ya se integró.")
-                return
+                return True
             case PullState.CLOSED:
                 issue.comment(PULL_CLOSED.format(number=state.number))
                 self._to_person(
                     job, {**state.record(None), "reason": "pull_closed"}, "se cerró el PR"
                 )
-                return
+                return True
             case PullState.OPEN:
-                pass
-        self.notify(f"{where}: retomo el PR #{state.number}…")
-        if self._catch_up(job, state):
-            self._follow(job, state, rerun=True)
+                return False
+
+    def _archive(self, job: Job, saved: Saved, reason: str, why: str) -> None:
+        """El checkpoint ya no sirve: se aparta y el trabajo empieza de nuevo desde el issue."""
+        issue = job.issue
+        issue.archive(reason)
+        issue.run.emit("checkpoint_archived", {"reason": reason, "phase": saved.phase.value})
+        if saved.phase is Phase.PULL:
+            url = f"https://github.com/{job.repo.name}/pull/{saved.pull}"
+            link = ARCHIVED_PULL.format(url=url)
+        else:
+            link = ARCHIVED_LOCAL
+        issue.comment(ARCHIVED.format(why=why) + link)
+        self.notify(f"{job.repo.name}#{issue.number}: archivé el avance guardado ({why}).")
+        self._start(job, None)
 
     def _start(self, job: Job, retry: Retry | None) -> None:
         try:
@@ -514,12 +581,11 @@ class Coding:
             job.issue.run.emit("ci_flaky", {"checks": failing[:_LISTED_CHECKS]})
         return ci, flaky
 
-    def _catch_up(self, job: Job, state: _Pull) -> bool:
-        """Al retomar un PR: lo aplica sobre la base actual y lo verifica antes de seguir.
+    def _catch_up(self, job: Job, state: _Pull, source: Path, head: str) -> bool:
+        """Al retomar un PR: lo aplica sobre la base actual (`head`) y lo verifica antes de seguir.
 
         False si no se pudo y ya quedó para una persona.
         """
-        source, head = self.latest(job)
         state.source = source
         rebased = rebase(source, state.base, head, state.tree, state.diff)
         if rebased is not None:
