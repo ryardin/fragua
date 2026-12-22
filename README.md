@@ -157,11 +157,18 @@ fragua mode set owner/repo normal    # comprueba la App, crea las labels y muest
 fragua run                           # mira GitHub cada minuto; Ctrl+C para detenerlo
 ```
 
-Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progress` y lo trabaja. Por ahora todavía no lo resuelve sola: deja un comentario y lo pasa a `needs-human-decision`. Para ver una propuesta de cambio, seguí usando `fragua try`.
+Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progress` y el Coder lo trabaja igual que en `fragua try`, con el mismo límite de gasto. Después:
+
+- **Si la propuesta pasa los tests**, Fragua abre un PR en borrador desde la rama `agent/<número>-<título>`, con el informe y `Closes #<número>`, y pasa el issue a `needs-human-approval`. Revisalo e integralo vos: Fragua nunca integra.
+- **Si no lo logra**, comenta el informe en el issue y lo pasa a `needs-human-decision`.
+- **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
+
+El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propuesta también queda guardada en `~/.fragua/proposals/`, como las de `try`.
 
 - **Quién puede marcar issues:** solo los usuarios de `allowed_users` en tu configuración. En un repo de tu cuenta personal, `fragua connect` te agrega a vos. En uno de una organización, sumá a cada persona con `fragua connect owner/repo --allow usuario`. Si alguien más pone la label, Fragua la ignora y te avisa.
 - **De a un issue por vez,** en el orden en que se marcaron.
 - **No toma trabajo** si el kill switch está activo o se agotó el presupuesto, y te dice por qué.
+- **Si algo falla de su lado** (Docker, el modelo, la red), avisa en el issue sin dar detalles de tu máquina y lo pasa a `needs-human-decision`. El detalle queda en la terminal.
 - **Consultar no gasta tu cuota de GitHub** cuando no hay cambios.
 - `fragua mode set` crea en el repo las labels que usa Fragua: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
 
@@ -173,7 +180,7 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | :--- | :--- |
 | `~/.fragua/config/` | Tu configuración: repos conectados, límites de gasto y modelos. Es un repo git, y cada cambio se usa una vez commiteado |
 | `~/.fragua/repos/owner__repo/` | La copia del código que usa Fragua |
-| `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe, diff y sus datos |
+| `~/.fragua/proposals/` | Las propuestas de `fragua try` y `fragua run`: informe, diff y sus datos |
 | `~/.fragua/measurements/` | Las mediciones de `fragua evals measure` |
 | `~/.fragua/example-dataset-github/` | Los issues de ejemplo con los que mide (`example-dataset/` con `--example local`) |
 | `~/.fragua/state/` | Historial, costos, kill switch y qué issue trabaja Fragua |
@@ -192,7 +199,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua app create` | Crea tu GitHub App |
 | `fragua app show` | Muestra tu GitHub App y comprueba su clave |
 | `fragua mode set owner/repo normal` | Deja que Fragua escriba en GitHub en ese repo |
-| `fragua run` | Toma de a uno los issues marcados con `ready-for-dev` |
+| `fragua run` | Toma de a uno los issues marcados con `ready-for-dev` y abre un PR en borrador con la propuesta |
 | `fragua doctor` | Comprueba Docker y el aislamiento |
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |

@@ -1,0 +1,174 @@
+"""Rama, commit y PR en borrador, con el token de la App.
+
+El commit se arma con la API de git de GitHub, no con `git push`: así GitHub lo firma y queda
+"Verified", que muchos repos exigen. Solo se suben los archivos que cambian; el resto lo pone
+GitHub desde la versión base.
+"""
+
+import base64
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from http import HTTPStatus
+from typing import Final
+from urllib.parse import quote
+
+import httpx
+from pydantic import BaseModel, TypeAdapter
+
+from fragua.app.issues import IssueClient
+from fragua.app.rest import expect, parse, send
+from fragua.github import api_headers
+from fragua.state.labels import Status
+
+_DRAFT_NOT_SUPPORTED: Final = "draft"
+
+
+@dataclass(frozen=True)
+class FileChange:
+    path: str
+    mode: str
+    """Como en git: `100644`, o `100755` si es ejecutable."""
+    content: bytes | None
+    """`None` si el archivo se borra."""
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    url: str
+    draft: bool
+    reused: bool = False
+    """Ya estaba abierto para la rama: se actualizó en vez de abrir otro."""
+
+
+class _Sha(BaseModel):
+    sha: str
+
+
+class _Pull(BaseModel):
+    number: int
+    html_url: str
+    draft: bool = False
+
+
+@dataclass(frozen=True)
+class PullClient:
+    client: httpx.Client
+    token: Callable[[str], str]
+
+    def push(
+        self,
+        repo: str,
+        branch: str,
+        base_commit: str,
+        base_tree: str,
+        message: str,
+        changes: Sequence[FileChange],
+    ) -> str:
+        """Deja la rama apuntando a un commit nuevo sobre `base_commit`. Devuelve su sha."""
+        entries: list[dict[str, object]] = []
+        for change in changes:
+            sha: str | None = None
+            if change.content is not None:
+                sha = self._post(
+                    repo,
+                    "git/blobs",
+                    {"content": base64.b64encode(change.content).decode(), "encoding": "base64"},
+                    f"subir {change.path}",
+                )
+            entries.append({"path": change.path, "mode": change.mode, "type": "blob", "sha": sha})
+        tree = self._post(
+            repo, "git/trees", {"base_tree": base_tree, "tree": entries}, "armar el árbol"
+        )
+        commit = self._post(
+            repo,
+            "git/commits",
+            {"message": message, "tree": tree, "parents": [base_commit]},
+            "crear el commit",
+        )
+        self._point(repo, branch, commit)
+        return commit
+
+    def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
+        """Abre el PR en borrador, o actualiza el que ya esté abierto para esa rama."""
+        owner = repo.split("/")[0]
+        found = self._request(
+            "GET", f"/repos/{repo}/pulls?head={quote(f'{owner}:{branch}')}&state=open", repo
+        )
+        expect(found, HTTPStatus.OK, f"buscar el PR de {branch}")
+        existing = parse(TypeAdapter(list[_Pull]), found.content)
+        if existing:
+            pull = existing[0]
+            updated = self._request(
+                "PATCH", f"/repos/{repo}/pulls/{pull.number}", repo, {"title": title, "body": body}
+            )
+            expect(updated, HTTPStatus.OK, f"actualizar el PR #{pull.number}")
+            return PullRequest(pull.number, pull.html_url, pull.draft, reused=True)
+        fields: dict[str, object] = {"title": title, "head": branch, "base": base, "body": body}
+        created = self._request("POST", f"/repos/{repo}/pulls", repo, {**fields, "draft": True})
+        if (
+            created.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+            and _DRAFT_NOT_SUPPORTED in created.text.lower()
+        ):
+            # Los repos privados de cuentas gratuitas no tienen PRs en borrador.
+            created = self._request("POST", f"/repos/{repo}/pulls", repo, fields)
+        expect(created, HTTPStatus.CREATED, f"abrir el PR de {branch}")
+        pull = parse(TypeAdapter(_Pull), created.content)
+        return PullRequest(pull.number, pull.html_url, pull.draft)
+
+    def _point(self, repo: str, branch: str, commit: str) -> None:
+        created = self._request(
+            "POST", f"/repos/{repo}/git/refs", repo, {"ref": f"refs/heads/{branch}", "sha": commit}
+        )
+        if created.status_code != HTTPStatus.UNPROCESSABLE_ENTITY:
+            expect(created, HTTPStatus.CREATED, f"crear la rama {branch}")
+            return
+        # La rama ya existía, de un intento anterior: es de Fragua y se reemplaza.
+        moved = self._request(
+            "PATCH",
+            f"/repos/{repo}/git/refs/heads/{quote(branch)}",
+            repo,
+            {"sha": commit, "force": True},
+        )
+        expect(moved, HTTPStatus.OK, f"actualizar la rama {branch}")
+
+    def _post(self, repo: str, what: str, body: dict[str, object], action: str) -> str:
+        response = self._request("POST", f"/repos/{repo}/{what}", repo, body)
+        expect(response, HTTPStatus.CREATED, f"{action} en {repo}")
+        return parse(TypeAdapter(_Sha), response.content).sha
+
+    def _request(
+        self, method: str, path: str, repo: str, body: dict[str, object] | None = None
+    ) -> httpx.Response:
+        return send(self.client, method, path, api_headers(self.token(repo)), body)
+
+
+@dataclass(frozen=True)
+class RepoWriter:
+    """Todo lo que una corrida escribe en un repo: labels y comentarios del issue, rama y PR."""
+
+    issues: IssueClient
+    pulls: PullClient
+
+    def ensure_labels(self, repo: str) -> None:
+        self.issues.ensure_labels(repo)
+
+    def move(self, repo: str, number: int, current: Status, target: Status) -> None:
+        self.issues.move(repo, number, current, target)
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        self.issues.comment(repo, number, body)
+
+    def push(
+        self,
+        repo: str,
+        branch: str,
+        base_commit: str,
+        base_tree: str,
+        message: str,
+        changes: Sequence[FileChange],
+    ) -> str:
+        return self.pulls.push(repo, branch, base_commit, base_tree, message, changes)
+
+    def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
+        return self.pulls.open_draft(repo, branch, base, title, body)

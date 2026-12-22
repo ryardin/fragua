@@ -189,6 +189,7 @@ PROFILE: Final = Profile(
     registries=("pypi.org:443", "files.pythonhosted.org:443"),
     code=re.compile(r"\.py$"),
     tests=re.compile(r"(^|/)tests?/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$"),
+    data=re.compile(r"(^|/)(migrations|alembic|fixtures)/|\.sql$|(^|/)alembic\.ini$"),
     failures=(
         re.compile(r"^(?:FAILED|ERROR) (?!\()(.+?)(?: - .*)?$", re.MULTILINE),  # pytest
         re.compile(r"^(?:FAIL|ERROR): (.+)$", re.MULTILINE),  # unittest

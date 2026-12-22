@@ -9,9 +9,10 @@ from typing import Final
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter
 
-from fragua.github import API, GitHubError, api_headers
+from fragua.app.rest import expect, parse, send
+from fragua.github import API, api_headers
 from fragua.state.labels import STYLES, Status, check_transition
 
 _PAGE: Final = 100
@@ -77,8 +78,8 @@ class IssueClient:
         response = self._send("GET", path, headers)
         if response.status_code == HTTPStatus.NOT_MODIFIED:
             return None
-        self._expect(response, HTTPStatus.OK, f"leer los issues de {repo}")
-        issues = _parse(TypeAdapter(list[_Issue]), response.content)
+        expect(response, HTTPStatus.OK, f"leer los issues de {repo}")
+        issues = parse(TypeAdapter(list[_Issue]), response.content)
         markings: list[Marking] = []
         for issue in issues:
             if issue.pull_request is not None:
@@ -96,8 +97,8 @@ class IssueClient:
         last: _Event | None = None
         for _ in range(_MAX_PAGES):
             response = self._send("GET", url, api_headers(self.token(repo)), absolute=True)
-            self._expect(response, HTTPStatus.OK, f"leer el historial de {repo}#{issue.number}")
-            for event in _parse(TypeAdapter(list[_Event]), response.content):
+            expect(response, HTTPStatus.OK, f"leer el historial de {repo}#{issue.number}")
+            for event in parse(TypeAdapter(list[_Event]), response.content):
                 if (
                     event.event == "labeled"
                     and event.label is not None
@@ -124,9 +125,9 @@ class IssueClient:
         response = self._send(
             "GET", f"/repos/{repo}/labels?per_page={_PAGE}", api_headers(self.token(repo))
         )
-        self._expect(response, HTTPStatus.OK, f"leer las labels de {repo}")
+        expect(response, HTTPStatus.OK, f"leer las labels de {repo}")
         existing = {
-            label.name.lower() for label in _parse(TypeAdapter(list[_Label]), response.content)
+            label.name.lower() for label in parse(TypeAdapter(list[_Label]), response.content)
         }
         for status, style in STYLES.items():
             if status.value in existing:
@@ -139,7 +140,7 @@ class IssueClient:
             )
             # 422: otro la creó en el medio.
             if created.status_code != HTTPStatus.UNPROCESSABLE_ENTITY:
-                self._expect(created, HTTPStatus.CREATED, f"crear la label {status} en {repo}")
+                expect(created, HTTPStatus.CREATED, f"crear la label {status} en {repo}")
 
     def move(self, repo: str, number: int, current: Status, target: Status) -> None:
         """Cambia la label de estado. Primero pone la nueva, para que nunca quede sin ninguna."""
@@ -148,13 +149,13 @@ class IssueClient:
         added = self._send(
             "POST", f"/repos/{repo}/issues/{number}/labels", headers, {"labels": [target.value]}
         )
-        self._expect(added, HTTPStatus.OK, f"poner la label {target} en {repo}#{number}")
+        expect(added, HTTPStatus.OK, f"poner la label {target} en {repo}#{number}")
         removed = self._send(
             "DELETE", f"/repos/{repo}/issues/{number}/labels/{quote(current.value)}", headers
         )
         # 404: alguien ya la sacó.
         if removed.status_code != HTTPStatus.NOT_FOUND:
-            self._expect(removed, HTTPStatus.OK, f"sacar la label {current} de {repo}#{number}")
+            expect(removed, HTTPStatus.OK, f"sacar la label {current} de {repo}#{number}")
 
     def comment(self, repo: str, number: int, body: str) -> None:
         response = self._send(
@@ -163,7 +164,7 @@ class IssueClient:
             api_headers(self.token(repo)),
             {"body": body},
         )
-        self._expect(response, HTTPStatus.CREATED, f"comentar en {repo}#{number}")
+        expect(response, HTTPStatus.CREATED, f"comentar en {repo}#{number}")
 
     def _send(
         self,
@@ -174,26 +175,4 @@ class IssueClient:
         *,
         absolute: bool = False,
     ) -> httpx.Response:
-        try:
-            return self.client.request(
-                method, path if absolute else f"{API}{path}", headers=headers, json=body
-            )
-        except httpx.HTTPError as exc:
-            raise GitHubError(f"no se pudo consultar GitHub: {type(exc).__name__}") from exc
-
-    @staticmethod
-    def _expect(response: httpx.Response, status: HTTPStatus, what: str) -> None:
-        if response.status_code == status:
-            return
-        if response.status_code in (HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS) and (
-            response.headers.get("x-ratelimit-remaining") == "0"
-        ):
-            raise GitHubError(f"no se pudo {what}: se alcanzó el límite de consultas de GitHub")
-        raise GitHubError(f"no se pudo {what}: GitHub respondió {response.status_code}")
-
-
-def _parse[T](adapter: TypeAdapter[T], data: bytes) -> T:
-    try:
-        return adapter.validate_json(data)
-    except ValidationError as exc:
-        raise GitHubError("GitHub devolvió una respuesta inesperada") from exc
+        return send(self.client, method, path, headers, body, absolute=absolute)

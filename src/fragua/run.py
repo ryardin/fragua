@@ -3,10 +3,12 @@
 Cada vuelta mira los issues con `ready-for-dev` de los repos en modo normal. Ignora los que
 marcó alguien que no está en `allowed_users`, y si el freno o el presupuesto lo impiden no toma
 ninguno. Si puede, toma el marcado hace más tiempo: lease, label `in-progress` y a trabajar.
+Mientras trabaja renueva el lease; si algo sale mal, deja el issue a una persona.
 """
 
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+import threading
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Final, Protocol
@@ -14,26 +16,43 @@ from typing import Final, Protocol
 from pydantic import JsonValue
 
 from fragua.app.issues import Marking
+from fragua.app.pulls import FileChange, PullRequest
 from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
-from fragua.modes.guard import Effect, EffectKind, Proposed, WriteGuard
+from fragua.modes.guard import Effect, EffectKind, Executed, Proposed, WriteGuard
+from fragua.modes.kill_switch import KillSwitchActive
 from fragua.obs.trace import RunContext
 from fragua.state.labels import Status
-from fragua.state.store import Item, Key, Lease, WorkState, fenced
+from fragua.state.store import Item, Key, Lease, LeaseLost, WorkState, fenced
 
 LEASE_TTL: Final = timedelta(minutes=15)
+RENEW_EVERY: Final = LEASE_TTL.total_seconds() / 3
 
 
 class Markings(Protocol):
     def marked(self, repo: str) -> list[Marking] | None: ...
 
 
-class IssueWriter(Protocol):
+class GitHubWriter(Protocol):
     def ensure_labels(self, repo: str) -> None: ...
 
     def move(self, repo: str, number: int, current: Status, target: Status) -> None: ...
 
     def comment(self, repo: str, number: int, body: str) -> None: ...
+
+    def push(
+        self,
+        repo: str,
+        branch: str,
+        base_commit: str,
+        base_tree: str,
+        message: str,
+        changes: Sequence[FileChange],
+    ) -> str: ...
+
+    def open_draft(
+        self, repo: str, branch: str, base: str, title: str, body: str
+    ) -> PullRequest: ...
 
 
 class NotWriting(FraguaError):
@@ -42,9 +61,9 @@ class NotWriting(FraguaError):
 
 @dataclass(frozen=True)
 class GuardedIssue:
-    """Escrituras sobre un issue: pasan por el modo, el freno y el lease de la corrida."""
+    """Escrituras sobre un issue y su PR: pasan por el modo, el freno y el lease de la corrida."""
 
-    writer: IssueWriter
+    writer: GitHubWriter
     guard: WriteGuard
     state: WorkState
     lease: Lease
@@ -75,23 +94,48 @@ class GuardedIssue:
             body,
         )
 
+    def push(
+        self,
+        branch: str,
+        base_commit: str,
+        base_tree: str,
+        message: str,
+        changes: Sequence[FileChange],
+        diff: str,
+    ) -> str:
+        return self._write(
+            EffectKind.PUSH,
+            f"#{self.number}: commit en `{branch}`",
+            lambda: self.writer.push(self.repo, branch, base_commit, base_tree, message, changes),
+            diff,
+        )
+
+    def open_draft(self, branch: str, base: str, title: str, body: str) -> PullRequest:
+        return self._write(
+            EffectKind.PULL_REQUEST,
+            f"#{self.number}: PR en borrador desde `{branch}`",
+            lambda: self.writer.open_draft(self.repo, branch, base, title, body),
+            body,
+        )
+
     def save(self, status: Status, data: dict[str, JsonValue]) -> Item:
         key = self.lease.key
         current = self.state.item(key)
         version = current.version if current is not None else 0
         return self.state.save(self.lease, status.value, data, version, self.clock())
 
-    def _write(
-        self, kind: EffectKind, summary: str, action: Callable[[], None], artifact: str = ""
-    ) -> None:
+    def _write[T](
+        self, kind: EffectKind, summary: str, action: Callable[[], T], artifact: str = ""
+    ) -> T:
         effect = Effect(kind, self.repo, summary, artifact or summary)
-        result = self.guard.execute(
+        result: Executed[T] | Proposed = self.guard.execute(
             self.run,
             effect,
             lambda: fenced(self.state, self.lease, self.run, self.clock(), action),
         )
         if isinstance(result, Proposed):
             raise NotWriting(f"{self.repo} ya no está en modo normal: no se escribió en GitHub")
+        return result.value
 
 
 @dataclass(frozen=True)
@@ -105,20 +149,42 @@ class Worker(Protocol):
     def work(self, job: Job) -> None: ...
 
 
-NOT_YET: Final = (
-    "Fragua tomó este issue, pero todavía no sabe resolverlo sola. Lo deja para que decida una "
-    "persona. Para ver una propuesta de cambio: `fragua try {repo}#{number}`."
+FAILED: Final = (
+    "Fragua no pudo terminar este issue por un error de su lado. Lo deja para que decida una "
+    "persona. El detalle quedó en la terminal donde corre `fragua run`."
 )
 
 
-@dataclass(frozen=True)
-class NotYet:
-    """Hasta que Fragua sepa trabajar issues sola: avisa en el issue y lo deja a una persona."""
+@contextmanager
+def renewing(
+    state: WorkState,
+    lease: Lease,
+    run: RunContext,
+    clock: Callable[[], datetime],
+    every: float,
+) -> Generator[None]:
+    """Renueva el lease cada `every` segundos mientras dura el bloque.
 
-    def work(self, job: Job) -> None:
-        job.issue.comment(NOT_YET.format(repo=job.repo.name, number=job.marking.number))
-        job.issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
-        job.issue.save(Status.NEEDS_HUMAN_DECISION, {"reason": "not_yet"})
+    Si no puede renovarlo (otra corrida tomó el issue), deja de intentar: las escrituras que
+    sigan fallan por el fencing, que es lo que protege a GitHub.
+    """
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.wait(every):
+            try:
+                state.renew(lease, LEASE_TTL, clock())
+            except LeaseLost as exc:
+                run.emit("lease_lost", {"reason": str(exc)})
+                return
+
+    thread = threading.Thread(target=beat, name="fragua-lease", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 @dataclass(frozen=True)
@@ -126,14 +192,15 @@ class Taker:
     """Toma un issue: lease, label `in-progress`, trabajo y liberación del lease."""
 
     state: WorkState
-    writer_for: Callable[[str], AbstractContextManager[IssueWriter]]
-    """Escritor con un token propio de la corrida, revocado al salir."""
+    writer_for: Callable[[str], AbstractContextManager[GitHubWriter]]
+    """Escritor con tokens propios de la corrida, revocados al salir."""
     guard: WriteGuard
     worker: Worker
     new_run: Callable[[RepoEntry, int], RunContext]
     clock: Callable[[], datetime]
     owner: str
     notify: Callable[[str], None]
+    renew_every: float = RENEW_EVERY
 
     def __call__(self, marking: Marking, repo: RepoEntry) -> bool:
         lease = self.state.acquire(
@@ -146,7 +213,10 @@ class Taker:
         run.emit("issue_taken", {"event": marking.event_id, "actor": marking.actor})
         self.notify(f"Tomé {repo.name}#{marking.number}: {marking.title}")
         try:
-            with self.writer_for(repo.name) as writer:
+            with (
+                renewing(self.state, lease, run, self.clock, self.renew_every),
+                self.writer_for(repo.name) as writer,
+            ):
                 issue = GuardedIssue(
                     writer,
                     self.guard,
@@ -161,10 +231,23 @@ class Taker:
                 issue.move(Status.READY_FOR_DEV, Status.IN_PROGRESS)
                 issue.save(Status.IN_PROGRESS, {"event": marking.event_id})
                 self.state.first_time(marking.event_id, self.clock())
-                self.worker.work(Job(marking, repo, issue))
+                try:
+                    self.worker.work(Job(marking, repo, issue))
+                except (LeaseLost, KillSwitchActive, NotWriting):
+                    raise
+                except FraguaError as exc:
+                    self._hand_over(issue, run, exc)
         finally:
             self.state.release(lease)
         return True
+
+    def _hand_over(self, issue: GuardedIssue, run: RunContext, error: FraguaError) -> None:
+        """El trabajo falló: lo deja a una persona. El detalle queda solo en la máquina."""
+        run.emit("work_failed", {"error": type(error).__name__})
+        self.notify(f"No pude terminar {issue.repo}#{issue.number}: {error}")
+        issue.comment(FAILED)
+        issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
+        issue.save(Status.NEEDS_HUMAN_DECISION, {"reason": "error"})
 
 
 @dataclass
