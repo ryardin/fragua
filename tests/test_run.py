@@ -1,5 +1,5 @@
 import json
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient, Marking
+from fragua.app.pulls import FileChange, PullRequest
 from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_pinned, load_tree
@@ -20,7 +21,7 @@ from fragua.home import Home
 from fragua.modes.guard import ConfigModeStore, WriteGuard
 from fragua.modes.kill_switch import KillSwitch, KillSwitchActive
 from fragua.obs.trace import RunContext
-from fragua.run import LEASE_TTL, NOT_YET, IssueWriter, Job, NotWriting, NotYet, Runner, Taker
+from fragua.run import FAILED, LEASE_TTL, GitHubWriter, Job, NotWriting, Runner, Taker, Worker
 from fragua.scaffold import create_config
 from fragua.state.labels import InvalidTransition, Status
 from fragua.state.store import Key, StaleFencingToken, WorkState
@@ -338,9 +339,24 @@ def test_blocked_runner_says_why_and_waits(state: WorkState) -> None:
 # Tomar un issue
 
 
+LEFT = "Lo deja para una persona."
+
+
+@dataclass(frozen=True)
+class HandsOver:
+    """Un trabajo mínimo: comenta y deja el issue a una persona."""
+
+    def work(self, job: Job) -> None:
+        job.issue.comment(LEFT)
+        job.issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
+        job.issue.save(Status.NEEDS_HUMAN_DECISION, {"reason": "prueba"})
+
+
 @dataclass
 class FakeWriter:
     calls: list[str] = field(default_factory=list[str])
+    pushed: list[tuple[FileChange, ...]] = field(default_factory=list[tuple[FileChange, ...]])
+    bodies: list[str] = field(default_factory=list[str])
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
@@ -350,6 +366,24 @@ class FakeWriter:
 
     def comment(self, repo: str, number: int, body: str) -> None:
         self.calls.append(f"comentario: {body}")
+
+    def push(
+        self,
+        repo: str,
+        branch: str,
+        base_commit: str,
+        base_tree: str,
+        message: str,
+        changes: Sequence[FileChange],
+    ) -> str:
+        self.calls.append(f"commit en {branch}: {message}")
+        self.pushed.append(tuple(changes))
+        return "c0ffee"
+
+    def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
+        self.calls.append(f"PR {branch} -> {base}: {title}")
+        self.bodies.append(body)
+        return PullRequest(12, f"https://github.com/{repo}/pull/12", draft=True)
 
 
 @dataclass
@@ -361,13 +395,19 @@ class Setup:
     messages: list[str]
     tokens: list[str]
 
-    def taker(self, config: FraguaConfig, switch: FakeSwitchSource | None = None) -> Taker:
+    def taker(
+        self,
+        config: FraguaConfig,
+        switch: FakeSwitchSource | None = None,
+        worker: Worker | None = None,
+        renew_every: float = 3600,
+    ) -> Taker:
         guard = WriteGuard(
             ConfigModeStore(config), KillSwitch([switch or FakeSwitchSource()]), MemoryArtifacts()
         )
 
         @contextmanager
-        def writer_for(repo: str) -> Generator[IssueWriter]:
+        def writer_for(repo: str) -> Generator[GitHubWriter]:
             self.tokens.append("emitido")
             try:
                 yield self.writer
@@ -381,11 +421,12 @@ class Setup:
             self.state,
             writer_for,
             guard,
-            NotYet(),
+            worker or HandsOver(),
             new_run,
             self.clock,
             "esta",
             self.messages.append,
+            renew_every,
         )
 
 
@@ -409,7 +450,7 @@ def test_taking_an_issue_marks_it_and_leaves_it_to_a_person(setup: Setup, tmp_pa
     assert setup.writer.calls == [
         "labels",
         "ready-for-dev->in-progress",
-        f"comentario: {NOT_YET.format(repo=REPO, number=7)}",
+        f"comentario: {LEFT}",
         "in-progress->needs-human-decision",
     ]
     item = setup.state.item(Key.of(REPO, 7))
@@ -448,21 +489,15 @@ class LosesItsLease:
 @pytest.mark.scenario("STATE-002-S1")
 def test_a_run_that_lost_the_issue_does_not_write_to_github(setup: Setup, tmp_path: Path) -> None:
     config = config_with(tmp_path, Mode.NORMAL)
-    taker = setup.taker(config)
-    taker = Taker(
-        taker.state,
-        taker.writer_for,
-        taker.guard,
-        LosesItsLease(setup),
-        taker.new_run,
-        taker.clock,
-        taker.owner,
-        taker.notify,
-    )
+    taker = setup.taker(config, worker=LosesItsLease(setup))
     with pytest.raises(StaleFencingToken):
         taker(marking(7), config.repo(REPO))
     assert setup.writer.calls == ["labels", "ready-for-dev->in-progress"]
-    assert "stale_fencing_token" in [event.event for event in setup.sink.events]
+    events = [event.event for event in setup.sink.events]
+    assert "stale_fencing_token" in events
+    # Perder el issue no es una falla del trabajo: no se avisa ni se intenta dejarlo a nadie.
+    assert "work_failed" not in events
+    assert not any("No pude terminar" in message for message in setup.messages)
     assert setup.tokens == ["emitido", "revocado"]
 
 
@@ -528,8 +563,12 @@ def test_run_takes_a_marked_issue(home: Home, monkeypatch: pytest.MonkeyPatch) -
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "Mirando org/tienda cada 60 segundos" in result.output
     assert "Tomé org/tienda#7: Issue 7" in result.output
+    # El repo no tiene copia local: el trabajo falla y el issue queda para una persona.
+    assert "No pude terminar org/tienda#7: falta completar la conexión" in result.output
     calls = api.calls()
     assert calls.count(f"POST {ISSUES}/7/comments") == 1
+    comment = next(r for r in api.seen if r.url.path == f"{ISSUES}/7/comments")
+    assert json.loads(comment.content) == {"body": FAILED}
     assert json.loads(
         next(r.content for r in api.seen if r.url.path.endswith("/7/labels") and r.method == "POST")
     ) == {"labels": ["in-progress"]}

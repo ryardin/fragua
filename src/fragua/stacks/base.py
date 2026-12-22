@@ -47,6 +47,8 @@ class Profile:
     """Archivos de código del lenguaje."""
     tests: re.Pattern[str]
     """Archivos que son tests o los acompañan, como los de una carpeta de tests."""
+    data: re.Pattern[str] | None = None
+    """Archivos que cambian el esquema o los datos de una base, como las migraciones."""
     failures: tuple[re.Pattern[str], ...] = ()
     """Una falla por coincidencia, en la salida de sus herramientas de tests."""
     missing_tool: re.Pattern[str] | None = None

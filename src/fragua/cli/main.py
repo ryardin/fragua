@@ -9,7 +9,7 @@ import tempfile
 import time
 import uuid
 import webbrowser
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -29,6 +29,7 @@ from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient
 from fragua.app.protection import describe as describe_protection
 from fragua.app.protection import read_protection
+from fragua.app.pulls import PullClient, RepoWriter
 from fragua.app.tokens import GitHubApp, TokenCache, describe_permissions
 from fragua.budget.entries import JsonlBudgetLedger
 from fragua.budget.guard import BudgetExceeded, BudgetGuard, WarningLog
@@ -42,6 +43,7 @@ from fragua.config.loader import (
     REPOS,
     ROUTING,
     DirectoryTree,
+    PinnedConfig,
     UnregisteredRepo,
     load_candidate,
     load_pinned,
@@ -73,6 +75,7 @@ from fragua.github import (
     TOKEN_VARIABLE,
     GitHubError,
     HttpGitHub,
+    Issue,
     clone_url,
     git_credentials,
     parse_issue,
@@ -92,6 +95,7 @@ from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
 from fragua.proposals import (
     Proposal,
     Saved,
+    SavedProposal,
     applied,
     printable,
     render,
@@ -99,11 +103,12 @@ from fragua.proposals import (
     saved_proposal,
     saved_proposals,
 )
-from fragua.run import IssueWriter, NotYet, Runner, Taker
+from fragua.run import GitHubWriter, Job, Runner, Taker
 from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.state.store import WorkState
+from fragua.work import Coding, Solution
 from fragua.workspace import open_workspace
 
 spanish.apply()
@@ -392,6 +397,7 @@ def run_forever(
         int, typer.Option(min=10, help="Segundos entre cada consulta a GitHub")
     ] = 60,
     once: Annotated[bool, typer.Option("--once", help="Consultar una vez y terminar")] = False,
+    timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
     config_repo: ConfigRepo,
     instance_id: InstanceId = "central",
     state_dir: StateDir,
@@ -432,9 +438,13 @@ def run_forever(
         tokens = TokenCache(github)
 
         @contextmanager
-        def writer_for(repo: str) -> Generator[IssueWriter]:
-            with github.run_token(repo) as token:
-                yield IssueClient(client, lambda _: token.token.get_secret_value())
+        def writer_for(repo: str) -> Generator[GitHubWriter]:
+            # Tokens propios de la corrida: se renuevan si el trabajo dura más de una hora.
+            run_tokens = TokenCache(github)
+            try:
+                yield RepoWriter(IssueClient(client, run_tokens), PullClient(client, run_tokens))
+            finally:
+                run_tokens.close()
 
         def guard() -> WriteGuard:
             return WriteGuard(
@@ -448,7 +458,10 @@ def run_forever(
                 state,
                 writer_for,
                 guard(),
-                NotYet(),
+                Coding(
+                    _solver(client, tokens, config_repo, switch, state_dir, instance_id, timeout),
+                    typer.echo,
+                ),
                 new_run,
                 utc_now,
                 f"{instance_id}-{uuid.uuid4().hex[:8]}",
@@ -485,6 +498,37 @@ def run_forever(
             typer.echo("Fragua se detuvo.")
         finally:
             tokens.close()
+
+
+def _solver(
+    client: httpx.Client,
+    tokens: TokenCache,
+    config_repo: Path,
+    switch: KillSwitch,
+    state_dir: Path,
+    instance_id: str,
+    timeout: int,
+) -> Callable[[Job], Solution]:
+    """Cómo trabaja el Coder un issue tomado por `run`: como en `try`, con el token de la App."""
+
+    def solve(job: Job) -> Solution:
+        pinned = load_pinned(config_repo)
+        entry = pinned.config.repo(job.repo.name)
+        source, command = _connected(entry)
+        ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
+        _remaining(pinned, ledger, entry, job.issue.number, instance_id)
+        check_role(pinned.config.routing, build_providers(pinned.config.routing), "coder")
+        token = tokens(entry.name)
+        found = HttpGitHub(client, token).issue(entry.name, job.issue.number)
+        _prepare_docker(entry.stack)
+        commit = update_source(
+            source, clone_url(entry.name), entry.base_branch, git_credentials(token)
+        )
+        workshop = _Workshop(pinned, ledger, switch, state_dir, instance_id)
+        proposal, _ = workshop.propose("run", entry, found, source, commit, command, timeout)
+        return Solution(proposal, source, entry.base_branch)
+
+    return solve
 
 
 _WAIT_FOR_GITHUB: Final = 15 * 60
@@ -689,6 +733,92 @@ class _KeepLocal:
     def pause(self, run: RunContext, reason: str) -> None: ...
 
 
+def _remaining(
+    pinned: PinnedConfig,
+    ledger: JsonlBudgetLedger,
+    entry: RepoEntry,
+    number: int,
+    instance_id: str,
+) -> Decimal:
+    """Lo que queda para gastar en el issue; falla si no queda nada."""
+    scope = Scope(entry.name, instance_id, number)
+    levels = evaluate(
+        ledger.entries(), pinned.config.policies.budget, entry, scope, utc_now()
+    ).levels
+    remaining = min(level.remaining for level in levels)
+    if remaining <= 0:
+        raise FraguaError(
+            f"no queda presupuesto: mirá `fragua budget status --repo {entry.name} "
+            f"--issue {number}`"
+        )
+    return remaining
+
+
+@dataclass(frozen=True)
+class _Workshop:
+    """El Coder trabaja un issue y la propuesta queda guardada. Igual en `try` y en `run`."""
+
+    pinned: PinnedConfig
+    ledger: JsonlBudgetLedger
+    switch: KillSwitch
+    state_dir: Path
+    instance_id: str
+
+    def propose(
+        self,
+        prefix: str,
+        entry: RepoEntry,
+        found: Issue,
+        source: Path,
+        commit: str,
+        command: str,
+        timeout: int,
+    ) -> tuple[Proposal, SavedProposal]:
+        config = self.pinned.config
+        progress = _Progress(JsonlTraceSink(self.state_dir / "traces", self.instance_id))
+        run = RunContext(
+            sink=progress,
+            clock=utc_now,
+            instance_id=self.instance_id,
+            config_sha=self.pinned.sha,
+            run_id=f"{prefix}-{uuid.uuid4().hex[:12]}",
+            role="coder",
+            repo=entry.name,
+            issue=found.number,
+        )
+        guard = BudgetGuard(
+            config,
+            self.ledger,
+            WarningLog(self.state_dir / "budget-warnings"),
+            progress,
+            _KeepLocal(),
+        )
+        started = time.monotonic()
+        outcome = propose(
+            run,
+            Coder(
+                ModelRouter(config.routing, build_providers(config.routing), guard),
+                config.policies.coder,
+                self.switch.ensure_inactive,
+            ),
+            Project(entry.stack, source, commit, entry.name.split("/")[1], timeout * 60),
+            Task(found.title, found.body, f"issue #{found.number}", command),
+            config.routing.roles["coder"].tools,
+            progress.notify,
+        )
+        spent = (e.cost_usd for e in self.ledger.entries() if e.run_id == run.run_id)
+        proposal = Proposal(
+            repo=entry.name,
+            issue=found,
+            commit=commit,
+            outcome=outcome,
+            cost_usd=sum(spent, Decimal(0)),
+            seconds=time.monotonic() - started,
+            notices=tuple(progress.notices),
+        )
+        return proposal, save(default_home().proposals, run.run_id, proposal, utc_now())
+
+
 @app.command("try")
 def try_issue(
     *,
@@ -711,18 +841,8 @@ def try_issue(
 
     # Primero lo que puede fallar rápido y gratis.
     ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
-    scope = Scope(entry.name, instance_id, number)
-    levels = evaluate(
-        ledger.entries(), pinned.config.policies.budget, entry, scope, utc_now()
-    ).levels
-    remaining = min(level.remaining for level in levels)
-    if remaining <= 0:
-        raise FraguaError(
-            f"no queda presupuesto: mirá `fragua budget status --repo {entry.name} "
-            f"--issue {number}`"
-        )
-    providers = build_providers(pinned.config.routing)
-    model = check_role(pinned.config.routing, providers, "coder")
+    remaining = _remaining(pinned, ledger, entry, number, instance_id)
+    model = check_role(pinned.config.routing, build_providers(pinned.config.routing), "coder")
     token = os.environ.get(TOKEN_VARIABLE) or None
     with httpx.Client(timeout=30) as client:
         found = HttpGitHub(client, token).issue(entry.name, number)
@@ -733,44 +853,9 @@ def try_issue(
     typer.echo(f"Gasto máximo de esta corrida: {remaining:.2f} USD, según tus límites.")
     _prepare_docker(entry.stack)
     commit = update_source(source, clone_url(entry.name), entry.base_branch, git_credentials(token))
-
-    progress = _Progress(JsonlTraceSink(state_dir / "traces", instance_id))
-    run = RunContext(
-        sink=progress,
-        clock=utc_now,
-        instance_id=instance_id,
-        config_sha=pinned.sha,
-        run_id=f"try-{uuid.uuid4().hex[:12]}",
-        role="coder",
-        repo=entry.name,
-        issue=number,
-    )
-    guard = BudgetGuard(
-        pinned.config, ledger, WarningLog(state_dir / "budget-warnings"), progress, _KeepLocal()
-    )
-    started = time.monotonic()
-    outcome = propose(
-        run,
-        Coder(
-            ModelRouter(pinned.config.routing, providers, guard),
-            pinned.config.policies.coder,
-            switch.ensure_inactive,
-        ),
-        Project(entry.stack, source, commit, entry.name.split("/")[1], timeout * 60),
-        Task(found.title, found.body, f"issue #{number}", command),
-        pinned.config.routing.roles["coder"].tools,
-        progress.notify,
-    )
-    proposal = Proposal(
-        repo=entry.name,
-        issue=found,
-        commit=commit,
-        outcome=outcome,
-        cost_usd=sum((e.cost_usd for e in ledger.entries() if e.run_id == run.run_id), Decimal(0)),
-        seconds=time.monotonic() - started,
-        notices=tuple(progress.notices),
-    )
-    saved = save(default_home().proposals, run.run_id, proposal, utc_now())
+    workshop = _Workshop(pinned, ledger, switch, state_dir, instance_id)
+    proposal, saved = workshop.propose("try", entry, found, source, commit, command, timeout)
+    outcome = proposal.outcome
     typer.echo(f"\n{render(proposal)}")
     if saved.diff:
         lines = printable(outcome.diff).splitlines()

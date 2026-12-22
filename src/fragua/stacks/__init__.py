@@ -24,6 +24,7 @@ __all__ = [
     "Profile",
     "RepoFiles",
     "StackName",
+    "changes_data",
     "detect",
     "failures",
     "has_tests",
@@ -86,6 +87,13 @@ def failures(output: str) -> frozenset[str]:
 def is_test(path: str) -> bool:
     """Si el archivo es un test o lo acompaña, para algún perfil."""
     return any(each.tests.search(path) for each in _ALL)
+
+
+def changes_data(paths: Iterable[str]) -> tuple[str, ...]:
+    """Los archivos que cambian el esquema o los datos de una base, para algún perfil."""
+    return tuple(
+        path for path in paths if any(each.data and each.data.search(path) for each in _ALL)
+    )
 
 
 def has_tests(paths: Iterable[str]) -> bool:
