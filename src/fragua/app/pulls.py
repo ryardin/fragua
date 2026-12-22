@@ -65,7 +65,10 @@ class PullClient:
         message: str,
         changes: Sequence[FileChange],
     ) -> str:
-        """Deja la rama apuntando a un commit nuevo sobre `base_commit`. Devuelve su sha."""
+        """Deja la rama apuntando a un commit nuevo sobre `base_commit`. Devuelve su sha.
+
+        `base_commit` es el padre: la base del repo, o el commit anterior del PR.
+        """
         entries: list[dict[str, object]] = []
         for change in changes:
             sha: str | None = None
@@ -77,8 +80,13 @@ class PullClient:
                     f"subir {change.path}",
                 )
             entries.append({"path": change.path, "mode": change.mode, "type": "blob", "sha": sha})
-        tree = self._post(
-            repo, "git/trees", {"base_tree": base_tree, "tree": entries}, "armar el árbol"
+        # Sin cambios (para volver a correr la CI), el commit reusa el árbol de la base.
+        tree = (
+            self._post(
+                repo, "git/trees", {"base_tree": base_tree, "tree": entries}, "armar el árbol"
+            )
+            if entries
+            else base_tree
         )
         commit = self._post(
             repo,

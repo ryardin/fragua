@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import typer
 
+from fragua.app.checks import CheckClient, CiWait
 from fragua.app.create import exchange, manifest_server
 from fragua.app.credentials import AppCredentials
 from fragua.app.credentials import load as load_credentials
@@ -398,6 +399,12 @@ def run_forever(
     ] = 60,
     once: Annotated[bool, typer.Option("--once", help="Consultar una vez y terminar")] = False,
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
+    ci_interval: Annotated[
+        int, typer.Option(min=5, help="Segundos entre cada consulta a la CI de un PR")
+    ] = 20,
+    ci_timeout: Annotated[
+        int, typer.Option(min=1, help="Minutos máximos de espera a la CI de un PR")
+    ] = 60,
     config_repo: ConfigRepo,
     instance_id: InstanceId = "central",
     state_dir: StateDir,
@@ -463,6 +470,7 @@ def run_forever(
                 guard(),
                 Coding(
                     _solver(client, tokens, config_repo, switch, state_dir, instance_id, timeout),
+                    _ci_wait(CheckClient(client, tokens), ci_interval, ci_timeout),
                     typer.echo,
                 ),
                 new_run,
@@ -501,6 +509,10 @@ def run_forever(
             typer.echo("Fragua se detuvo.")
         finally:
             tokens.close()
+
+
+def _ci_wait(checks: CheckClient, every: int, minutes: int) -> CiWait:
+    return CiWait(checks.checks, every=every, timeout=minutes * 60)
 
 
 def _solver(
