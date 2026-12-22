@@ -107,8 +107,14 @@ def discard(home: Home, candidate: Candidate) -> None:
         remove_tree(candidate.path.parent)
 
 
-def register(home: Home, info: RepoInfo, stack: str, test_command: str) -> RepoEntry:
-    """Agrega o actualiza el repo en `repos.yaml` y guarda la versión, sin tocar lo demás."""
+def register(
+    home: Home, info: RepoInfo, stack: str, test_command: str, allow: tuple[str, ...] = ()
+) -> RepoEntry:
+    """Agrega o actualiza el repo en `repos.yaml` y guarda la versión, sin tocar lo demás.
+
+    Quiénes pueden marcar issues: `allow` se suma a los que ya había. En un repo de una persona
+    que nunca tuvo la lista, si no se indica nadie, queda solo esa persona.
+    """
     values: dict[str, object] = {
         "name": info.full_name,
         "stack": stack,
@@ -121,7 +127,15 @@ def register(home: Home, info: RepoInfo, stack: str, test_command: str) -> RepoE
         for entry in repos:
             if str(entry["name"]).lower() == info.full_name.lower():
                 entry.update(values)
+                if allow:
+                    entry["allowed_users"] = _merged(entry.get("allowed_users"), allow)
+                elif "allowed_users" not in entry and info.personal_owner is not None:
+                    entry["allowed_users"] = [info.personal_owner]
                 return
+        if allow:
+            values["allowed_users"] = _merged(None, allow)
+        elif info.personal_owner is not None:
+            values["allowed_users"] = [info.personal_owner]
         if repos:
             repos.append(values)
         else:
@@ -130,3 +144,13 @@ def register(home: Home, info: RepoInfo, stack: str, test_command: str) -> RepoE
 
     config = edit_config(home.config, REPOS, change, f"Conectar {info.full_name}")
     return config.repo(info.full_name)
+
+
+def _merged(current: object, added: tuple[str, ...]) -> list[str]:
+    users = [str(user) for user in cast(list[object], current or [])]
+    known = {user.lower() for user in users}
+    for user in added:
+        if user.lower() not in known:
+            users.append(user)
+            known.add(user.lower())
+    return users

@@ -9,13 +9,14 @@ import tempfile
 import time
 import uuid
 import webbrowser
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated, Final
+from typing import Annotated, Final, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -25,18 +26,20 @@ from fragua.app.create import exchange, manifest_server
 from fragua.app.credentials import AppCredentials
 from fragua.app.credentials import load as load_credentials
 from fragua.app.credentials import save as save_credentials
+from fragua.app.issues import IssueClient
 from fragua.app.protection import describe as describe_protection
 from fragua.app.protection import read_protection
-from fragua.app.tokens import GitHubApp, describe_permissions
+from fragua.app.tokens import GitHubApp, TokenCache, describe_permissions
 from fragua.budget.entries import JsonlBudgetLedger
-from fragua.budget.guard import BudgetGuard, WarningLog
+from fragua.budget.guard import BudgetExceeded, BudgetGuard, WarningLog
 from fragua.budget.policy import LEVEL_NAMES, Action, Scope, evaluate
 from fragua.cli import spanish
 from fragua.clock import utc_now
 from fragua.coder.agent import Coder, NewTests, Status, Task
 from fragua.coder.propose import Project, propose
-from fragua.config.edit import require_config, use_model
+from fragua.config.edit import edit_config, require_config, use_model
 from fragua.config.loader import (
+    REPOS,
     ROUTING,
     DirectoryTree,
     UnregisteredRepo,
@@ -46,7 +49,7 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
-from fragua.config.models import RepoEntry
+from fragua.config.models import Mode, RepoEntry
 from fragua.connect import RepoSource, discard, prepare, register, update_source
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
@@ -82,6 +85,7 @@ from fragua.llm.compatible import LOCAL
 from fragua.llm.providers import build_providers, check_role, endpoints
 from fragua.llm.router import ModelRouter, route_for
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
+from fragua.modes.guard import ConfigModeStore, FileArtifactStore, WriteGuard
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
 from fragua.obs.events import TraceEvent
 from fragua.obs.trace import JsonlTraceSink, RunContext, TraceSink, read_traces
@@ -95,9 +99,11 @@ from fragua.proposals import (
     saved_proposal,
     saved_proposals,
 )
+from fragua.run import IssueWriter, NotYet, Runner, Taker
 from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, open_sandbox
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
+from fragua.state.store import WorkState
 from fragua.workspace import open_workspace
 
 spanish.apply()
@@ -299,6 +305,10 @@ def connect_repo(
     ] = None,
     test_command: Annotated[str | None, typer.Option(help="Comando para correr los tests")] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Aceptar lo detectado sin preguntar")] = False,
+    allow: Annotated[
+        list[str] | None,
+        typer.Option(help="Sumar un usuario de GitHub que puede marcar issues; repetible"),
+    ] = None,
 ) -> None:
     """Conecta un repo de GitHub, solo para lectura."""
     home = default_home()
@@ -312,7 +322,7 @@ def connect_repo(
         )
     try:
         chosen = _choose(candidate.detections, stack, test_command, yes)
-        entry = register(home, candidate.info, *chosen)
+        entry = register(home, candidate.info, *chosen, _logins(allow or []))
     except BaseException:
         discard(home, candidate)
         raise
@@ -320,8 +330,23 @@ def connect_repo(
     typer.echo(f"  Rama base: {entry.base_branch}")
     typer.echo(f"  Tests: {entry.test_command}")
     typer.echo(f"  Copia del código: {candidate.path}")
+    if entry.allowed_users:
+        typer.echo(f"  Pueden marcar issues para Fragua: {', '.join(entry.allowed_users)}")
+    else:
+        typer.echo(
+            "  Nadie puede marcar issues para Fragua todavía. Para habilitarte: "
+            f"fragua connect {entry.name} --allow tu-usuario"
+        )
     _report_app(load_credentials(default_home().secrets), entry.name, entry.base_branch)
     typer.echo("Para comprobar si tu máquina puede correr sus tests: fragua doctor")
+
+
+def _logins(values: list[str]) -> tuple[str, ...]:
+    logins = tuple(value.strip().removeprefix("@") for value in values)
+    for login in logins:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", login):
+            raise FraguaError(f"`{login}` no es un usuario de GitHub")
+    return logins
 
 
 def _http() -> httpx.Client:
@@ -358,6 +383,108 @@ def _report_app(credentials: AppCredentials | None, repo: str, branch: str) -> N
     typer.echo(f"La App {credentials.slug} está instalada en {repo}.")
     for line in describe_protection(protection, branch):
         typer.echo(line)
+
+
+@app.command("run")
+def run_forever(
+    *,
+    interval: Annotated[
+        int, typer.Option(min=10, help="Segundos entre cada consulta a GitHub")
+    ] = 60,
+    once: Annotated[bool, typer.Option("--once", help="Consultar una vez y terminar")] = False,
+    config_repo: ConfigRepo,
+    instance_id: InstanceId = "central",
+    state_dir: StateDir,
+    live_branch: LiveBranch = "main",
+    remote: Remote = None,
+) -> None:
+    """Toma de a uno los issues marcados con `ready-for-dev`, mientras esté abierto."""
+    credentials = load_credentials(default_home().secrets)
+    if credentials is None:
+        raise FraguaError("para trabajar en GitHub Fragua necesita tu App: fragua app create")
+    state = WorkState(state_dir / "work.db")
+    switch = _switch(State(state_dir), config_repo, live_branch, remote)
+    ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
+    sink = JsonlTraceSink(state_dir / "traces", instance_id)
+    pinned = load_pinned(config_repo)
+
+    def new_run(repo: RepoEntry, number: int) -> RunContext:
+        return RunContext(
+            sink,
+            utc_now,
+            instance_id,
+            pinned.sha,
+            f"run-{uuid.uuid4().hex[:12]}",
+            "runner",
+            repo.name,
+            number,
+        )
+
+    def blocked(repo: RepoEntry) -> str | None:
+        if reason := switch.active_reason():
+            return f"el kill switch está activo ({reason})"
+        scope = Scope(repo.name, instance_id, None)
+        decision = evaluate(ledger.entries(), pinned.config.policies.budget, repo, scope, utc_now())
+        return str(BudgetExceeded(decision)) if decision.action is Action.PAUSE else None
+
+    with _http() as client:
+        github = GitHubApp(client, credentials)
+        tokens = TokenCache(github)
+
+        @contextmanager
+        def writer_for(repo: str) -> Generator[IssueWriter]:
+            with github.run_token(repo) as token:
+                yield IssueClient(client, lambda _: token.token.get_secret_value())
+
+        def guard() -> WriteGuard:
+            return WriteGuard(
+                ConfigModeStore(pinned.config), switch, FileArtifactStore(state_dir / "artifacts")
+            )
+
+        runner = Runner(
+            IssueClient(client, tokens),
+            state,
+            lambda marking, repo: Taker(
+                state,
+                writer_for,
+                guard(),
+                NotYet(),
+                new_run,
+                utc_now,
+                f"{instance_id}-{uuid.uuid4().hex[:8]}",
+                typer.echo,
+            )(marking, repo),
+            blocked,
+            new_run,
+            typer.echo,
+            utc_now,
+        )
+        watched: tuple[str, ...] = ()
+        try:
+            while True:
+                pinned = load_pinned(config_repo)
+                repos = [r for r in pinned.config.repos.repos if r.mode is Mode.NORMAL]
+                if not repos:
+                    raise FraguaError(
+                        "ningún repo está en modo normal. Para que Fragua trabaje en uno: "
+                        "fragua mode set owner/repo normal"
+                    )
+                names = tuple(repo.name for repo in repos)
+                if names != watched:
+                    watched = names
+                    typer.echo(f"Mirando {', '.join(names)} cada {interval} segundos.")
+                    typer.echo("Marcá un issue con `ready-for-dev` para que Fragua lo tome.")
+                try:
+                    runner.tick(repos)
+                except GitHubError as exc:
+                    _warn(f"Aviso: {exc}. Vuelvo a probar en la próxima consulta.")
+                if once:
+                    break
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            typer.echo("Fragua se detuvo.")
+        finally:
+            tokens.close()
 
 
 _WAIT_FOR_GITHUB: Final = 15 * 60
@@ -880,6 +1007,53 @@ def mode_status(
     typer.echo(f"Kill switch: {f'ACTIVO ({reason})' if reason else 'inactivo'}")
     for repo in config.repos.repos:
         typer.echo(f"{repo.name}: {repo.mode}")
+
+
+@mode_app.command("set")
+def mode_set(
+    repo: Annotated[str, typer.Argument(help="owner/repo")],
+    mode: Annotated[Mode, typer.Argument(help="normal: Fragua escribe en GitHub")],
+    config_repo: ConfigRepo,
+) -> None:
+    """Cambia el modo de un repo. En normal, Fragua puede escribir en GitHub con tu App."""
+    name = parse_repo_name(repo)
+    credentials = load_credentials(default_home().secrets)
+    if mode is Mode.NORMAL:
+        if credentials is None:
+            raise FraguaError("para escribir en GitHub Fragua necesita tu App: fragua app create")
+        with _http() as client:
+            installation = GitHubApp(client, credentials).installation(name)
+        if installation is None:
+            raise FraguaError(
+                f"la App {credentials.slug} no está instalada en {name}. "
+                f"Instalala desde {credentials.install_url}"
+            )
+        if missing := installation.missing_permissions():
+            raise FraguaError(
+                f"a la App {credentials.slug} le faltan permisos en {name}: "
+                f"{describe_permissions(missing)}. Aceptalos en {credentials.html_url}"
+            )
+
+    def change(document: dict[str, object]) -> None:
+        for entry in cast(list[dict[str, object]], document["repos"]):
+            if str(entry["name"]).lower() == name.lower():
+                entry["mode"] = mode.value
+                return
+        raise FraguaError(f"{name} no está conectado: fragua connect {name}")
+
+    entry = edit_config(config_repo, REPOS, change, f"Modo {mode.value} en {name}").repo(name)
+    typer.echo(f"{entry.name} quedó en modo {entry.mode}.")
+    if mode is not Mode.NORMAL:
+        typer.echo("Fragua no escribe en GitHub en este repo.")
+        return
+    _report_app(credentials, entry.name, entry.base_branch)
+    if credentials is not None:
+        with _http() as client, GitHubApp(client, credentials).run_token(entry.name) as token:
+            IssueClient(client, lambda _: token.token.get_secret_value()).ensure_labels(entry.name)
+        typer.echo("Las labels de Fragua están en el repo, incluida `ready-for-dev`.")
+    users = ", ".join(entry.allowed_users) or "nadie todavía"
+    typer.echo(f"Pueden marcar issues con `ready-for-dev`: {users}.")
+    typer.echo("Para que Fragua los tome: fragua run")
 
 
 @mode_app.command("drill")

@@ -148,6 +148,23 @@ fragua app create              # en tu cuenta; --org mi-org para una organizaci�
 
 Se abre el navegador con la App ya armada: confirmá en GitHub y después instalala en los repos donde va a trabajar Fragua. La App pide escribir contenido, pull requests, issues y checks, y leer Actions. No pide permiso para cambiar los workflows de CI ni la configuración del repo. Su clave privada queda en `~/.fragua/secrets/`, legible solo por tu usuario. `fragua app show` comprueba que GitHub la acepta.
 
+### Que Fragua tome issues sola
+
+Con la App instalada, pasá el repo a modo normal y dejá `fragua run` abierto:
+
+```bash
+fragua mode set owner/repo normal    # comprueba la App, crea las labels y muestra qué le falta a la rama
+fragua run                           # mira GitHub cada minuto; Ctrl+C para detenerlo
+```
+
+Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progress` y lo trabaja. Por ahora todavía no lo resuelve sola: deja un comentario y lo pasa a `needs-human-decision`. Para ver una propuesta de cambio, seguí usando `fragua try`.
+
+- **Quién puede marcar issues:** solo los usuarios de `allowed_users` en tu configuración. En un repo de tu cuenta personal, `fragua connect` te agrega a vos. En uno de una organización, sumá a cada persona con `fragua connect owner/repo --allow usuario`. Si alguien más pone la label, Fragua la ignora y te avisa.
+- **De a un issue por vez,** en el orden en que se marcaron.
+- **No toma trabajo** si el kill switch está activo o se agotó el presupuesto, y te dice por qué.
+- **Consultar no gasta tu cuota de GitHub** cuando no hay cambios.
+- `fragua mode set` crea en el repo las labels que usa Fragua: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
+
 ## Dónde queda cada cosa
 
 Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés actualizarla o desinstalarla sin perderlos. Las carpetas donde ya trabajás no se tocan.
@@ -159,7 +176,7 @@ Fragua guarda tus datos en tu carpeta de usuario, separados del programa. Podés
 | `~/.fragua/proposals/` | Las propuestas de `fragua try`: informe, diff y sus datos |
 | `~/.fragua/measurements/` | Las mediciones de `fragua evals measure` |
 | `~/.fragua/example-dataset-github/` | Los issues de ejemplo con los que mide (`example-dataset/` con `--example local`) |
-| `~/.fragua/state/` | Historial, costos y kill switch |
+| `~/.fragua/state/` | Historial, costos, kill switch y qué issue trabaja Fragua |
 | `~/.fragua/secrets/` | La clave de tu GitHub App |
 
 En Windows, `~` es `C:\Users\<usuario>`. Para usar otra ubicación, definí la variable `FRAGUA_HOME`.
@@ -174,6 +191,8 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua connect owner/repo` | Conecta un repo o actualiza su copia |
 | `fragua app create` | Crea tu GitHub App |
 | `fragua app show` | Muestra tu GitHub App y comprueba su clave |
+| `fragua mode set owner/repo normal` | Deja que Fragua escriba en GitHub en ese repo |
+| `fragua run` | Toma de a uno los issues marcados con `ready-for-dev` |
 | `fragua doctor` | Comprueba Docker y el aislamiento |
 | `fragua test owner/repo` | Corre los tests de un repo conectado dentro del sandbox |
 | `fragua try owner/repo#12` | Propone y prueba un cambio para un issue |

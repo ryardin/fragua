@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from fragua.stacks import StackName
 
 RepoName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")]
+GitHubLogin = Annotated[str, Field(pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")]
 Usd = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -33,6 +34,12 @@ class RepoEntry(StrictModel):
     mode: Mode = Mode.PROPOSALS_ONLY
     max_parallel_issues: Annotated[int, Field(ge=1)] = 1
     daily_budget_usd: Usd | None = None
+    allowed_users: tuple[GitHubLogin, ...] = ()
+    """Quiénes pueden marcar issues para que Fragua los trabaje. Sin nadie, no toma ninguno."""
+
+    def allows(self, login: str) -> bool:
+        # GitHub no distingue mayúsculas en los nombres de usuario.
+        return login.lower() in {user.lower() for user in self.allowed_users}
 
 
 class ReposFile(StrictModel):
