@@ -14,7 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from pydantic import JsonValue
+
 from fragua import stacks
+from fragua.app.checks import CiResult, CiRun
 from fragua.app.pulls import FileChange
 from fragua.coder.agent import Status as Result
 from fragua.gitio import git, git_bytes
@@ -85,15 +88,35 @@ DATA_CHANGE: Final = (
     "({files}). Esos cambios no se proponen como PR: los revisa una persona. La propuesta quedó "
     "guardada en la máquina donde corre Fragua: `fragua proposals {repo}`."
 )
-OPENED: Final = "Fragua abrió el PR #{number} en borrador. Falta que lo revise una persona."
-UPDATED: Final = (
-    "Fragua actualizó el PR #{number} con una propuesta nueva. Falta que lo revise una persona."
+OPENED: Final = "Fragua abrió el PR #{number} en borrador."
+UPDATED: Final = "Fragua actualizó el PR #{number} con una propuesta nueva."
+REVIEW: Final = "Falta que lo revise una persona."
+CI_PASSED: Final = "La CI del repo pasó."
+CI_FLAKY: Final = (
+    "La CI falló una vez y pasó al repetirla sin cambios: puede haber un test inestable."
 )
+CI_NONE: Final = "El repo no tiene CI para los PRs: solo lo verificó Fragua."
+CI_FAILED: Final = (
+    "La CI del repo falló, también al repetirla sin cambios. Lo deja para que decida una persona."
+)
+CI_TIMEOUT: Final = "La CI del repo no terminó a tiempo. Lo deja para que decida una persona."
+RERUN: Final = "Volver a correr la CI"
+_LISTED_CHECKS: Final = 10
+
+
+def _failed_checks(run: CiRun) -> str:
+    lines = [
+        f"- {printable(check.name)}" + (f": {check.url}" if check.url else "")
+        for check in run.failed[:_LISTED_CHECKS]
+    ]
+    return quiet_mentions("\n".join(lines))
 
 
 @dataclass(frozen=True)
 class Coding:
     solve: Callable[[Job], Solution]
+    wait_ci: Callable[[str, str], CiRun]
+    """Espera la CI del repo sobre un commit y dice cómo terminó."""
     notify: Callable[[str], None]
 
     def work(self, job: Job) -> None:
@@ -133,11 +156,39 @@ class Coding:
         pull = issue.open_draft(
             branch, solution.base_branch, title, for_github(report, f"\nCloses #{issue.number}\n")
         )
-        issue.comment((UPDATED if pull.reused else OPENED).format(number=pull.number))
-        issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
-        issue.save(
-            Status.NEEDS_HUMAN_APPROVAL,
-            {"pull": pull.number, "branch": branch, "commit": commit},
-        )
         draft = "" if pull.draft else " (el repo no admite borradores: quedó como PR común)"
-        self.notify(f"Abrí el PR {pull.url}{draft}")
+        self.notify(f"Abrí el PR {pull.url}{draft}. Espero la CI del repo…")
+        ci = self.wait_ci(job.repo.name, commit)
+        flaky = False
+        if ci.result is CiResult.FAILED:
+            # Puede ser un test inestable: se repite una vez, sobre el mismo código.
+            self.notify("La CI falló. La vuelvo a correr una vez, sin cambios…")
+            commit = issue.push(branch, commit, tree, RERUN, (), "")
+            first, ci = ci, self.wait_ci(job.repo.name, commit)
+            flaky = ci.result is CiResult.PASSED
+            if flaky:
+                failing: list[JsonValue] = [check.name for check in first.failed]
+                issue.run.emit("ci_flaky", {"checks": failing[:_LISTED_CHECKS]})
+        opened = (UPDATED if pull.reused else OPENED).format(number=pull.number)
+        record: dict[str, JsonValue] = {
+            "pull": pull.number,
+            "branch": branch,
+            "commit": commit,
+            "ci": ci.result.value,
+        }
+        if ci.result in (CiResult.FAILED, CiResult.TIMEOUT):
+            failed = ci.result is CiResult.FAILED
+            text = CI_FAILED if failed else CI_TIMEOUT
+            listing = f"\n\n{_failed_checks(ci)}" if failed and ci.failed else ""
+            issue.comment(f"{opened} {text}{listing}")
+            issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
+            reason = "ci_failed" if failed else "ci_timeout"
+            issue.save(Status.NEEDS_HUMAN_DECISION, {**record, "reason": reason})
+            what = "falló" if failed else "no terminó a tiempo"
+            self.notify(f"{job.repo.name}#{issue.number}: la CI {what}; queda para una persona.")
+            return
+        note = CI_FLAKY if flaky else CI_NONE if ci.result is CiResult.NONE else CI_PASSED
+        issue.comment(f"{opened} {note} {REVIEW}")
+        issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
+        issue.save(Status.NEEDS_HUMAN_APPROVAL, {**record, "flaky": flaky})
+        self.notify(f"{job.repo.name}#{issue.number}: {note} Queda para que lo revises.")

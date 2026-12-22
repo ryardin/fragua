@@ -2,7 +2,7 @@ import base64
 import json
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -12,11 +12,13 @@ import pytest
 from typer.testing import CliRunner
 
 from fragua import stacks
+from fragua.app.checks import Check, CheckClient, CheckState, CiResult, CiRun, CiWait, excerpt
 from fragua.app.credentials import save as save_credentials
 from fragua.app.pulls import FileChange, PullClient
 from fragua.cli import main as cli
 from fragua.coder.agent import Attempt, NewTests, Outcome, Status
 from fragua.coder.verify import Verification
+from fragua.config.loader import FraguaConfig
 from fragua.config.models import Mode
 from fragua.errors import FraguaError
 from fragua.github import GitHubError, Issue
@@ -26,9 +28,16 @@ from fragua.proposals import Proposal
 from fragua.run import FAILED, LEASE_TTL, Job, renewing
 from fragua.state.store import Key, LeaseLost, WorkState
 from fragua.work import (
+    CI_FAILED,
+    CI_FLAKY,
+    CI_NONE,
+    CI_PASSED,
+    CI_TIMEOUT,
     DATA_CHANGE,
     NOT_SOLVED,
     OPENED,
+    RERUN,
+    REVIEW,
     Coding,
     Solution,
     branch_for,
@@ -167,12 +176,16 @@ def solution(
     return Solution(proposal, repo, "main")
 
 
-def coding(found: Solution, messages: list[str]) -> Coding:
+GREEN = CiRun(CiResult.PASSED, (Check("tests", CheckState.PASSED, "u"),))
+
+
+def coding(found: Solution, messages: list[str], *ci: CiRun) -> Coding:
     def solve(job: Job) -> Solution:
         assert job.issue.number == 7
         return found
 
-    return Coding(solve, messages.append)
+    results = iter(ci or (GREEN,))
+    return Coding(solve, lambda repo, sha: next(results), messages.append)
 
 
 @pytest.mark.scenario("COD-001-S1")
@@ -187,7 +200,7 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         "ready-for-dev->in-progress",
         "commit en agent/7-sumar-el-descuento: Sumar el descuento (#7)",
         "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
-        f"comentario: {OPENED.format(number=12)}",
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
     assert {change.path for change in setup.writer.pushed[0]} == {
@@ -203,10 +216,16 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
     item = setup.state.item(Key.of(REPO, 7))
     assert item is not None
     assert item.state == "needs-human-approval"
-    assert item.data == {"branch": "agent/7-sumar-el-descuento", "commit": "c0ffee", "pull": 12}
+    assert item.data == {
+        "branch": "agent/7-sumar-el-descuento",
+        "commit": "c0ffee",
+        "pull": 12,
+        "ci": "pasó",
+        "flaky": False,
+    }
     kinds = [e.data["kind"] for e in setup.sink.events if e.event == "effect_executed"]
     assert kinds == ["label", "label", "push", "pull_request", "comment", "label"]
-    assert setup.messages[-1] == "Abrí el PR https://github.com/org/tienda/pull/12"
+    assert "Abrí el PR https://github.com/org/tienda/pull/12" in setup.messages[-2]
 
 
 @pytest.mark.parametrize("status", [Status.EXHAUSTED, Status.NO_CHANGES, Status.INTERRUPTED])
@@ -249,9 +268,9 @@ def test_a_failure_while_working_leaves_the_issue_to_a_person(setup: Setup, tmp_
     def broken(job: Job) -> Solution:
         raise FraguaError("Docker no responde en C:\\Users\\ana\\secreto")
 
-    assert setup.taker(config, worker=Coding(broken, setup.messages.append))(
-        marking(7), config.repo(REPO)
-    )
+    assert setup.taker(
+        config, worker=Coding(broken, lambda repo, sha: GREEN, setup.messages.append)
+    )(marking(7), config.repo(REPO))
     assert setup.writer.calls[2:] == [f"comentario: {FAILED}", "in-progress->needs-human-decision"]
     # El detalle, con rutas de la máquina, queda solo en la terminal.
     assert "secreto" in setup.messages[-1]
@@ -448,6 +467,254 @@ def test_other_pr_errors_are_reported() -> None:
         PullClient(api.client(), lambda repo: TOKEN).open_draft(REPO, "b", "main", "t", "x")
 
 
+# La CI del repo
+
+COMMITS = "/repos/org/tienda/commits"
+
+
+def run_json(
+    run_id: int,
+    name: str,
+    conclusion: str | None,
+    app: str = "github-actions",
+    output: dict[str, str] | None = None,
+) -> dict[str, object]:
+    return {
+        "id": run_id,
+        "name": name,
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+        "html_url": f"https://github.com/org/tienda/runs/{run_id}",
+        "app": {"slug": app},
+        "output": output or {},
+    }
+
+
+def runs(*items: dict[str, object]) -> httpx.Response:
+    return httpx.Response(200, json={"total_count": len(items), "check_runs": list(items)})
+
+
+def test_checks_include_runs_and_statuses_but_not_fraguas_own() -> None:
+    api = FakeApi()
+    api.on(
+        "GET",
+        f"{COMMITS}/abc/check-runs",
+        runs(
+            run_json(1, "tests", "success"),
+            run_json(2, "lint", "failure"),
+            run_json(3, "deploy-preview", None, app="vercel"),
+            run_json(4, "otra", "action_required", app="otra", output={"summary": "Falta @ana"}),
+            run_json(5, "fragua/verify", "failure", app="fragua"),
+            run_json(6, "docs", "skipped"),
+        ),
+    )
+    api.on(
+        "GET",
+        f"{COMMITS}/abc/status",
+        httpx.Response(
+            200,
+            json={
+                "statuses": [
+                    {"context": "ci/jenkins", "state": "error", "target_url": "https://j"},
+                    {"context": "ci/viejo", "state": "pending"},
+                ]
+            },
+        ),
+    )
+    found = CheckClient(api.client(), lambda repo: TOKEN).checks(REPO, "abc")
+    assert [(c.name, c.state, c.job) for c in found] == [
+        ("tests", CheckState.PASSED, 1),
+        ("lint", CheckState.FAILED, 2),
+        ("deploy-preview", CheckState.PENDING, None),
+        ("otra", CheckState.FAILED, None),
+        ("docs", CheckState.PASSED, 6),
+        ("ci/jenkins", CheckState.FAILED, None),
+        ("ci/viejo", CheckState.PENDING, None),
+    ]
+    assert found[3].summary == "Falta @ana"
+    assert found[5].url == "https://j"
+
+
+ACTIONS_LOG = """\
+2026-12-22T10:00:00.0000000Z ##[group]Run actions/checkout@v4
+2026-12-22T10:00:01.0000000Z bajando el código
+2026-12-22T10:00:02.0000000Z ##[endgroup]
+2026-12-22T10:00:03.0000000Z ##[group]Run pytest -q
+2026-12-22T10:00:04.0000000Z \x1b[31mFAILED tests/test_a.py::test_suma\x1b[0m
+2026-12-22T10:00:05.0000000Z TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789
+2026-12-22T10:00:06.0000000Z ##[error]Process completed with exit code 1.
+2026-12-22T10:00:07.0000000Z ##[group]Run post-checkout
+2026-12-22T10:00:08.0000000Z limpiando
+"""
+
+
+def test_the_excerpt_keeps_the_failed_step_without_secrets() -> None:
+    text = excerpt(ACTIONS_LOG)
+    assert text.startswith("Paso: Run pytest -q\n")
+    assert "FAILED tests/test_a.py::test_suma" in text
+    assert "##[error]Process completed with exit code 1." in text
+    for absent in ("ghp_", "bajando", "limpiando", "2026-12-22T", "\x1b["):
+        assert absent not in text
+    long = "##[group]Run x\n" + "\n".join(f"línea {n}" for n in range(1000))
+    lines = excerpt(long).splitlines()
+    assert lines[-1] == "línea 999"
+    assert len(lines) <= 151
+
+
+def test_the_log_of_an_actions_job_does_not_send_the_token_elsewhere() -> None:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.host == "api.github.com":
+            return httpx.Response(302, headers={"location": "https://logs.example.net/job/2?sig=x"})
+        return httpx.Response(200, content=ACTIONS_LOG.encode())
+
+    client = httpx.Client(transport=httpx.MockTransport(handle))
+    check = Check("lint", CheckState.FAILED, "u", job=2)
+    text = CheckClient(client, lambda repo: TOKEN).log(REPO, check)
+    assert "FAILED tests/test_a.py::test_suma" in text
+    assert seen[0].url.path == "/repos/org/tienda/actions/jobs/2/logs"
+    assert seen[0].headers["authorization"] == f"Bearer {TOKEN}"
+    assert "authorization" not in seen[1].headers
+
+
+def test_the_log_of_another_ci_is_what_it_reports() -> None:
+    check = Check(
+        "otra", CheckState.FAILED, "u", summary="falló el paso 3, clave sk-abcdefghijklmnopqrst"
+    )
+    text = CheckClient(FakeApi().client(), lambda repo: TOKEN).log(REPO, check)
+    assert text == "falló el paso 3, clave [REDACTED:api_key]"
+
+
+@dataclass
+class Timeline:
+    """Respuestas de la CI una tras otra; el tiempo avanza con cada espera."""
+
+    answers: list[tuple[Check, ...]]
+    now: float = 0
+    waits: list[float] = field(default_factory=list[float])
+
+    def checks(self, repo: str, sha: str) -> tuple[Check, ...]:
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def sleep(self, seconds: float) -> None:
+        # Si la espera no termina, el test falla en vez de colgarse.
+        assert len(self.waits) < 1000, "la espera no termina"
+        self.waits.append(seconds)
+        self.now += seconds
+
+    def wait(self, **options: float) -> CiWait:
+        return CiWait(self.checks, sleep=self.sleep, monotonic=lambda: self.now, **options)
+
+
+PENDING = Check("tests", CheckState.PENDING, "u")
+OK = Check("tests", CheckState.PASSED, "u")
+BAD = Check("lint", CheckState.FAILED, "u")
+
+
+def test_waiting_ends_when_every_check_finished() -> None:
+    timeline = Timeline([(), (PENDING,), (PENDING, OK), (OK, BAD)])
+    result = timeline.wait(every=20)(REPO, "abc")
+    assert result.result is CiResult.FAILED
+    assert result.failed == (BAD,)
+    assert timeline.waits == [20, 20, 20]
+    assert Timeline([(OK,)]).wait()(REPO, "abc").result is CiResult.PASSED
+
+
+def test_a_repo_without_ci_is_noticed_after_a_while() -> None:
+    timeline = Timeline([()])
+    assert timeline.wait(every=20, grace=60)(REPO, "abc").result is CiResult.NONE
+    assert timeline.now == 60
+
+
+def test_waiting_has_a_limit() -> None:
+    timeline = Timeline([(PENDING,)])
+    result = timeline.wait(every=20, timeout=100)(REPO, "abc")
+    assert result.result is CiResult.TIMEOUT
+    assert timeline.now == 100
+
+
+def test_the_ci_options_are_in_seconds_and_minutes() -> None:
+    wait = cli._ci_wait(CheckClient(FakeApi().client(), lambda repo: TOKEN), 20, 60)  # pyright: ignore[reportPrivateUsage]
+    assert (wait.every, wait.timeout) == (20, 3600)
+
+
+def red(*checks: Check) -> CiRun:
+    return CiRun(CiResult.FAILED, checks or (BAD,))
+
+
+def solved(setup: Setup, tmp_path: Path, *ci: CiRun) -> FraguaConfig:
+    repo, base, tree = proposal_repo(tmp_path)
+    config = config_with(tmp_path, Mode.NORMAL)
+    found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
+    assert setup.taker(config, worker=coding(found, setup.messages, *ci))(
+        marking(7), config.repo(REPO)
+    )
+    return config
+
+
+def test_a_check_that_fails_once_is_run_again_without_changes(setup: Setup, tmp_path: Path) -> None:
+    solved(setup, tmp_path, red(), GREEN)
+    assert setup.writer.calls[2:] == [
+        "commit en agent/7-sumar-el-descuento: Sumar el descuento (#7)",
+        "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
+        f"commit en agent/7-sumar-el-descuento: {RERUN}",
+        f"comentario: {OPENED.format(number=12)} {CI_FLAKY} {REVIEW}",
+        "in-progress->needs-human-approval",
+    ]
+    assert setup.writer.pushed[1] == ()
+    flaky = [e.data for e in setup.sink.events if e.event == "ci_flaky"]
+    assert flaky == [{"checks": ["lint"]}]
+    item = setup.state.item(Key.of(REPO, 7))
+    assert item is not None
+    assert (item.data["ci"], item.data["flaky"]) == ("pasó", True)
+
+
+def test_a_check_that_fails_twice_goes_to_a_person(setup: Setup, tmp_path: Path) -> None:
+    lint = Check("lint de @ana", CheckState.FAILED, "https://github.com/org/tienda/runs/2")
+    solved(setup, tmp_path, red(), red(lint, OK))
+    assert setup.writer.calls[-2:] == [
+        f"comentario: {OPENED.format(number=12)} {CI_FAILED}\n\n"
+        "- lint de @\u200bana: https://github.com/org/tienda/runs/2",
+        "in-progress->needs-human-decision",
+    ]
+    item = setup.state.item(Key.of(REPO, 7))
+    assert item is not None
+    assert (item.state, item.data["reason"]) == ("needs-human-decision", "ci_failed")
+
+
+def test_ci_that_never_finishes_goes_to_a_person(setup: Setup, tmp_path: Path) -> None:
+    solved(setup, tmp_path, CiRun(CiResult.TIMEOUT, (PENDING,)))
+    assert setup.writer.calls[-2:] == [
+        f"comentario: {OPENED.format(number=12)} {CI_TIMEOUT}",
+        "in-progress->needs-human-decision",
+    ]
+    assert len(setup.writer.pushed) == 1
+
+
+def test_without_ci_the_pr_still_goes_to_review(setup: Setup, tmp_path: Path) -> None:
+    solved(setup, tmp_path, CiRun(CiResult.NONE, ()))
+    assert setup.writer.calls[-2:] == [
+        f"comentario: {OPENED.format(number=12)} {CI_NONE} {REVIEW}",
+        "in-progress->needs-human-approval",
+    ]
+
+
+def test_an_empty_commit_reuses_the_tree() -> None:
+    api = git_api()
+    sha = PullClient(api.client(), lambda repo: TOKEN).push(
+        REPO, "agent/7-x", "c1", "t1", RERUN, ()
+    )
+    assert sha == "commit1"
+    assert f"POST {GIT}/trees" not in api.calls()
+    assert body_of(api, "POST", f"{GIT}/commits") == {
+        "message": RERUN,
+        "tree": "t1",
+        "parents": ["c1"],
+    }
+
+
 # CLI
 
 
@@ -462,6 +729,8 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     for (method, path), reply in git_api().routes.items():
         api.on(method, path, reply)
     api.on("DELETE", f"{ISSUES}/7/labels/in-progress", httpx.Response(200, json=[]))
+    api.on("GET", f"{COMMITS}/commit1/check-runs", runs(run_json(1, "tests", "success")))
+    api.on("GET", f"{COMMITS}/commit1/status", httpx.Response(200, json={"statuses": []}))
     monkeypatch.setattr(cli, "_http", api.client)
 
     def solver(*args: object) -> Callable[[Job], Solution]:
@@ -480,3 +749,4 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
         "POST /app/installations/7/access_tokens"
     )
     assert TOKEN not in result.output
+    assert "La CI del repo pasó" in result.output
