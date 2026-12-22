@@ -1047,6 +1047,10 @@ def mode_set(
         typer.echo("Fragua no escribe en GitHub en este repo.")
         return
     _report_app(credentials, entry.name, entry.base_branch)
+    if credentials is not None:
+        with _http() as client, GitHubApp(client, credentials).run_token(entry.name) as token:
+            IssueClient(client, lambda _: token.token.get_secret_value()).ensure_labels(entry.name)
+        typer.echo("Las labels de Fragua están en el repo, incluida `ready-for-dev`.")
     users = ", ".join(entry.allowed_users) or "nadie todavía"
     typer.echo(f"Pueden marcar issues con `ready-for-dev`: {users}.")
     typer.echo("Para que Fragua los tome: fragua run")

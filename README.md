@@ -153,7 +153,7 @@ Se abre el navegador con la App ya armada: confirmá en GitHub y después instal
 Con la App instalada, pasá el repo a modo normal y dejá `fragua run` abierto:
 
 ```bash
-fragua mode set owner/repo normal    # comprueba la App y muestra qué protecciones le faltan a la rama
+fragua mode set owner/repo normal    # comprueba la App, crea las labels y muestra qué le falta a la rama
 fragua run                           # mira GitHub cada minuto; Ctrl+C para detenerlo
 ```
 
@@ -163,7 +163,7 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
 - **De a un issue por vez,** en el orden en que se marcaron.
 - **No toma trabajo** si el kill switch está activo o se agotó el presupuesto, y te dice por qué.
 - **Consultar no gasta tu cuota de GitHub** cuando no hay cambios.
-- Fragua crea en el repo las labels que usa: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
+- `fragua mode set` crea en el repo las labels que usa Fragua: `ready-for-dev`, `in-progress`, `needs-human-decision`, `needs-human-approval`, `paused`, `done` y `ready-for-spec`.
 
 ## Dónde queda cada cosa
 

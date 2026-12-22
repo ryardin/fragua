@@ -588,12 +588,17 @@ def test_mode_set_normal_needs_the_app_and_reports_protections(
         **{
             "GET /repos/org/tienda/branches/main": httpx.Response(200, json={"protected": False}),
             "GET /repos/org/tienda/rules/branches/main": httpx.Response(200, json=[]),
+            "GET /repos/org/tienda/labels": httpx.Response(200, json=[{"name": "bug"}]),
+            "POST /repos/org/tienda/labels": httpx.Response(201),
         }
     )
     monkeypatch.setattr(cli, "_http", api.client)
     result = CliRunner().invoke(cli.app, ["mode", "set", REPO, "normal"])
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "quedó en modo normal" in result.output
+    assert api.calls().count("POST /repos/org/tienda/labels") == 7
+    assert "incluida `ready-for-dev`" in result.output
+    assert api.calls()[-1] == "DELETE /installation/token"
     assert "A la rama main le falta" in result.output
     assert "Pueden marcar issues con `ready-for-dev`: ana" in result.output
     assert load_pinned(home.config).config.repo(REPO).mode is Mode.NORMAL
