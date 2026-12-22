@@ -413,6 +413,9 @@ def run_forever(
     ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
     sink = JsonlTraceSink(state_dir / "traces", instance_id)
     pinned = load_pinned(config_repo)
+    # Sin el modelo no podría trabajar ningún issue: mejor no tomarlos.
+    model = check_role(pinned.config.routing, build_providers(pinned.config.routing), "coder")
+    typer.echo(f"Modelo: {model}")
 
     def new_run(repo: RepoEntry, number: int) -> RunContext:
         return RunContext(

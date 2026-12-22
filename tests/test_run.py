@@ -16,6 +16,7 @@ from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_pinned, load_tree
 from fragua.config.models import Mode, RepoEntry
+from fragua.errors import FraguaError
 from fragua.github import GitHubError
 from fragua.home import Home
 from fragua.modes.guard import ConfigModeStore, WriteGuard
@@ -554,6 +555,14 @@ def run_api() -> FakeApi:
     return api
 
 
+@pytest.fixture(autouse=True)
+def model_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    def ready(*args: object) -> str:
+        return "anthropic/modelo"
+
+    monkeypatch.setattr(cli, "check_role", ready)
+
+
 def test_run_takes_a_marked_issue(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:
     configured(home, NORMAL)
     save_credentials(home.secrets, credentials())
@@ -593,6 +602,23 @@ def test_run_needs_the_app_and_a_normal_repo(home: Home, monkeypatch: pytest.Mon
     result = CliRunner().invoke(cli.app, ["run", "--once"])
     assert result.exit_code != 0
     assert "fragua mode set owner/repo normal" in f"{result.output}{result.exception}"
+
+
+def test_run_does_not_start_without_the_model(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:
+    configured(home, NORMAL)
+    save_credentials(home.secrets, credentials())
+    api = run_api()
+    monkeypatch.setattr(cli, "_http", api.client)
+
+    def missing(*args: object) -> str:
+        raise FraguaError("falta la credencial del modelo: ejecutá `ant auth login`")
+
+    monkeypatch.setattr(cli, "check_role", missing)
+    result = CliRunner().invoke(cli.app, ["run", "--once"])
+    assert result.exit_code != 0
+    assert "falta la credencial del modelo" in f"{result.output}{result.exception}"
+    # No consultó ni tomó ningún issue.
+    assert api.seen == []
 
 
 def test_run_survives_github_errors(home: Home, monkeypatch: pytest.MonkeyPatch) -> None:

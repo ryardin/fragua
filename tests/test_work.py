@@ -50,6 +50,7 @@ from tests.test_run import (
     config_with,
     configured,
     marking,
+    model_ready,  # noqa: F401  # pyright: ignore[reportUnusedImport] - fixture automática
     run_api,
 )
 
