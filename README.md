@@ -2,7 +2,7 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** versión 0.2. Conectás un repo, elegís un issue y recibís una propuesta de cambio probada, aislada de tu máquina y con límites de gasto. Todavía no escribe en GitHub: el cambio lo aplicás vos.
+**Estado:** versión 0.3. Conectás un repo y Fragua propone cambios probados, aislados de tu máquina y con límites de gasto. Con `fragua try` elegís un issue y el cambio lo aplicás vos. Con `fragua run`, Fragua toma los issues que marcás y abre un PR en borrador con una GitHub App tuya. Nunca integra: eso lo decidís vos.
 
 Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-resuelve-un-modelo), por unos 0,05 USD cada uno, y en los 20 agregó tests que fallan sin el arreglo. Son chicos, de un solo archivo: en tu repo puede resolver menos y costar más.
 
@@ -11,7 +11,7 @@ Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-r
 Requiere Python 3.13, git y [uv](https://docs.astral.sh/uv/) (`python -m pip install --user uv`; si no queda en el PATH, usar `python -m uv`).
 
 ```sh
-uv tool install git+https://github.com/ryardin/fragua@v0.2.0
+uv tool install git+https://github.com/ryardin/fragua@v0.3.0
 fragua init                  # crea tu configuración
 fragua doctor                # comprueba que Docker esté listo
 fragua connect owner/repo    # conecta un repo, solo para lectura
@@ -21,6 +21,8 @@ fragua try owner/repo#12     # propone un cambio para ese issue (usa el modelo: 
 ```
 
 Si después la terminal no reconoce `fragua`, ejecutá `uv tool update-shell` y abrí otra terminal.
+
+Para que Fragua abra los PRs sola, seguí con [Tu GitHub App](#tu-github-app) y [Que Fragua tome issues sola](#que-fragua-tome-issues-sola).
 
 Para probarlo sin un repo propio, usá la tienda de ejemplo: `fragua connect ryardin/fragua-tienda` y `fragua try ryardin/fragua-tienda#7`.
 
@@ -140,7 +142,7 @@ Creá en GitHub un [token de acceso *fine-grained*](https://github.com/settings/
 
 ### Tu GitHub App
 
-Para escribir en GitHub, Fragua usa una GitHub App tuya, no tu cuenta. Así los PRs no salen a tu nombre y podés aprobarlos vos. Por ahora, `fragua connect` la usa para comprobar que está instalada en el repo y qué protecciones tiene su rama principal.
+Para escribir en GitHub, Fragua usa una GitHub App tuya, no tu cuenta. Así los PRs no salen a tu nombre y podés aprobarlos vos. `fragua connect` comprueba que esté instalada en el repo y qué protecciones tiene su rama principal, y `fragua run` la usa para escribir.
 
 ```bash
 fragua app create              # en tu cuenta; --org mi-org para una organización
@@ -150,7 +152,7 @@ Se abre el navegador con la App ya armada: confirmá en GitHub y después instal
 
 ### Que Fragua tome issues sola
 
-Con la App instalada, pasá el repo a modo normal y dejá `fragua run` abierto:
+Con el repo conectado y la App instalada, pasá el repo a modo normal y dejá `fragua run` abierto:
 
 ```bash
 fragua mode set owner/repo normal    # comprueba la App, crea las labels y muestra qué le falta a la rama
