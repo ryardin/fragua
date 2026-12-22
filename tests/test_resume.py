@@ -1,5 +1,6 @@
 """Checkpoints, Ctrl+C y retomar el trabajo que quedó a medias."""
 
+import signal
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,7 +30,7 @@ from fragua.gitio import git
 from fragua.home import Home
 from fragua.obs.trace import RunContext
 from fragua.proposals import Proposal
-from fragua.run import CLOSED, LEASE_TTL, PAUSED, Job, Runner, marking_of
+from fragua.run import CLOSED, LEASE_TTL, PAUSED, Job, Runner, marking_of, shielded
 from fragua.sandbox import SandboxError
 from fragua.state.labels import Status as Label
 from fragua.state.store import Checkpoint, Item, Key, StaleFencingToken, WorkState
@@ -326,6 +327,43 @@ def test_ctrl_c_pauses_the_issue_and_frees_it(setup: Setup, tmp_path: Path) -> N
     assert "work_failed" not in [event.event for event in setup.sink.events]
     # Lo que crea en Docker lleva la marca de la corrida.
     assert worker.owners == [(*sandbox.labels(), "--label", f"{sandbox.OWNER_LABEL}=esta")]
+
+
+@pytest.mark.scenario("RUN-003-S1")
+def test_a_second_ctrl_c_does_not_cut_the_pause_in_half(setup: Setup, tmp_path: Path) -> None:
+    class Impatient(FakeWriter):
+        def move(self, repo: str, number: int, current: Label, target: Label) -> None:
+            if target is Label.PAUSED:
+                # La persona aprieta Ctrl+C otra vez mientras Fragua cambia las labels.
+                signal.raise_signal(signal.SIGINT)
+            super().move(repo, number, current, target)
+
+    setup.writer = Impatient()
+    config = config_with(tmp_path, Mode.NORMAL)
+    with pytest.raises(KeyboardInterrupt):
+        setup.taker(config, worker=Stops())(marking(7), config.repo(REPO))
+    assert setup.writer.calls[-1] == "in-progress->paused"
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert item.state == "paused"
+    assert setup.messages[-1] == PAUSED.format(issue=f"{REPO}#7")
+    # Después, Ctrl+C vuelve a detener Fragua.
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_outside_the_main_thread_the_pause_is_not_shielded() -> None:
+    import threading
+
+    seen: list[object] = []
+
+    def pause() -> None:
+        with shielded():
+            seen.append(signal.getsignal(signal.SIGINT))
+
+    thread = threading.Thread(target=pause)
+    thread.start()
+    thread.join()
+    assert seen == [signal.default_int_handler]
 
 
 def test_ctrl_c_after_the_work_ended_changes_nothing(setup: Setup, tmp_path: Path) -> None:

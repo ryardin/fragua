@@ -10,6 +10,7 @@ Antes que los issues nuevos retoma los que quedaron a medias: los que se pausaro
 cerró el issue mientras tanto, no lo sigue.
 """
 
+import signal
 import threading
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -257,6 +258,20 @@ def renewing(
         thread.join()
 
 
+@contextmanager
+def shielded() -> Generator[None]:
+    """Otro Ctrl+C no corta a la mitad lo que deja el issue en orden: se ignora mientras dura."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 @dataclass(frozen=True)
 class Taker:
     """Toma un issue: lease, label `in-progress`, trabajo y liberación del lease."""
@@ -353,12 +368,13 @@ class Taker:
         if item is None or item.state != Status.IN_PROGRESS:
             return
         run.emit("work_paused", {})
-        try:
-            issue.move(Status.IN_PROGRESS, Status.PAUSED)
-        except FraguaError as exc:
-            # Sin la label igual se retoma: lo que manda es el estado guardado.
-            self.notify(f"No pude poner la label `paused`: {exc}")
-        issue.save(Status.PAUSED, dict(item.data))
+        with shielded():
+            # Primero el estado guardado: es lo que manda al retomar.
+            issue.save(Status.PAUSED, dict(item.data))
+            try:
+                issue.move(Status.IN_PROGRESS, Status.PAUSED)
+            except FraguaError as exc:
+                self.notify(f"No pude poner la label `paused`: {exc}")
         self.notify(PAUSED.format(issue=f"{issue.repo}#{issue.number}"))
 
     def _hand_over(self, issue: GuardedIssue, run: RunContext, error: FraguaError) -> None:
