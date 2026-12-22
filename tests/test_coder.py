@@ -673,3 +673,32 @@ def test_role_without_tools_cannot_start(scene: Scene, source: Path) -> None:
     project = Project("python", source, "HEAD", "r")
     with pytest.raises(FraguaError, match="no tiene herramientas"):
         propose(scene.run, coder, project, TASK, (), lambda _: None)
+
+
+def test_a_correction_starts_from_the_previous_proposal(draft: Draft, source: Path) -> None:
+    draft.replace("app.py", "a - b", "a + b")
+    draft.create("nuevo.py", "x = 1\n")
+    previous = draft.tree
+    again = Draft(source, "HEAD", previous)
+    assert (again.base, again.tree) == (draft.base, previous)
+    assert "a + b" in again.read("app.py")
+    assert "+    return a + b" in again.diff()
+    # El sandbox tiene la versión original: recibe la propuesta antes del primer comando.
+    runner = FakeRunner()
+    Workbench(again, runner).execute("pytest")
+    assert runner.log == [("load", "app.py", "nuevo.py"), ("run", "pytest")]
+
+
+def test_the_ci_log_reaches_the_coder_as_external_text(scene: Scene) -> None:
+    provider = ScriptedProvider([says("nada que cambiar")])
+    coder = Coder(scene.router(provider), CoderPolicy(), lambda: None)
+    task = replace(TASK, ci_log="FAILED tests/test_a.py::test_x")
+    box = Toolbox(Workbench(scene.draft, FakeRunner()), ALL)
+    coder.solve(scene.run, task, box, ran(0), lambda tree: PASSED)
+    first = provider.requests[0].messages[0]
+    assert isinstance(first, UserMessage)
+    logs = [p for p in first.parts if isinstance(p, Untrusted) and p.origin == "log de la CI"]
+    assert [p.text for p in logs] == ["FAILED tests/test_a.py::test_x"]
+    assert any("la CI del repo falló" in p for p in first.parts if isinstance(p, str))
+    # Sin log, el pedido no habla de la CI.
+    assert TASK.ci_log == ""

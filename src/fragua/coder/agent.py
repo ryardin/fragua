@@ -70,6 +70,8 @@ class Task:
     origin: str
     """De dónde salió el pedido, como `issue #12`."""
     test_command: str
+    ci_log: str = ""
+    """Si es un reintento: el log de la CI del repo que falló con la propuesta anterior."""
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,12 @@ def _request(task: Task, baseline: CommandResult, paths: Sequence[str]) -> UserM
         ),
         *_overview(paths),
     ]
+    if task.ci_log:
+        parts += [
+            "Ya hiciste un cambio para este pedido y está aplicado en la copia. Pasó los tests "
+            "acá, pero la CI del repo falló con él. Corregí la causa sin deshacer lo que sirve:",
+            Untrusted(task.ci_log, "log de la CI"),
+        ]
     if baseline.exit_code != 0:
         parts += [
             "Antes de tu cambio ya fallan. Puede ser por este problema o por otra causa, como que "

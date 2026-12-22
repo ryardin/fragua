@@ -109,7 +109,7 @@ from fragua.sandbox import Limits, cannot_launch, check_docker, ensure_image, op
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.state.store import WorkState
-from fragua.work import Coding, Solution
+from fragua.work import Coding, NoBudget, Retry, Solution
 from fragua.workspace import open_workspace
 
 spanish.apply()
@@ -446,6 +446,7 @@ def run_forever(
     with _http() as client:
         github = GitHubApp(client, credentials)
         tokens = TokenCache(github)
+        checks = CheckClient(client, tokens)
 
         @contextmanager
         def writer_for(repo: str) -> Generator[GitHubWriter]:
@@ -470,8 +471,10 @@ def run_forever(
                 guard(),
                 Coding(
                     _solver(client, tokens, config_repo, switch, state_dir, instance_id, timeout),
-                    _ci_wait(CheckClient(client, tokens), ci_interval, ci_timeout),
+                    _ci_wait(checks, ci_interval, ci_timeout),
+                    checks.log,
                     typer.echo,
+                    pinned.config.policies.coder.max_pr_retries,
                 ),
                 new_run,
                 utc_now,
@@ -523,10 +526,10 @@ def _solver(
     state_dir: Path,
     instance_id: str,
     timeout: int,
-) -> Callable[[Job], Solution]:
+) -> Callable[[Job, Retry | None], Solution]:
     """Cómo trabaja el Coder un issue tomado por `run`: como en `try`, con el token de la App."""
 
-    def solve(job: Job) -> Solution:
+    def solve(job: Job, retry: Retry | None) -> Solution:
         pinned = load_pinned(config_repo)
         entry = pinned.config.repo(job.repo.name)
         source, command = _connected(entry)
@@ -540,7 +543,7 @@ def _solver(
             source, clone_url(entry.name), entry.base_branch, git_credentials(token)
         )
         workshop = _Workshop(pinned, ledger, switch, state_dir, instance_id)
-        proposal, _ = workshop.propose("run", entry, found, source, commit, command, timeout)
+        proposal, _ = workshop.propose("run", entry, found, source, commit, command, timeout, retry)
         return Solution(proposal, source, entry.base_branch)
 
     return solve
@@ -762,7 +765,7 @@ def _remaining(
     ).levels
     remaining = min(level.remaining for level in levels)
     if remaining <= 0:
-        raise FraguaError(
+        raise NoBudget(
             f"no queda presupuesto: mirá `fragua budget status --repo {entry.name} "
             f"--issue {number}`"
         )
@@ -788,7 +791,9 @@ class _Workshop:
         commit: str,
         command: str,
         timeout: int,
+        retry: Retry | None = None,
     ) -> tuple[Proposal, SavedProposal]:
+        """Con `retry`, el Coder corrige su propuesta anterior con el log de la CI."""
         config = self.pinned.config
         progress = _Progress(JsonlTraceSink(self.state_dir / "traces", self.instance_id))
         run = RunContext(
@@ -817,9 +822,16 @@ class _Workshop:
                 self.switch.ensure_inactive,
             ),
             Project(entry.stack, source, commit, entry.name.split("/")[1], timeout * 60),
-            Task(found.title, found.body, f"issue #{found.number}", command),
+            Task(
+                found.title,
+                found.body,
+                f"issue #{found.number}",
+                command,
+                retry.ci_log if retry else "",
+            ),
             config.routing.roles["coder"].tools,
             progress.notify,
+            retry.tree if retry else None,
         )
         spent = (e.cost_usd for e in self.ledger.entries() if e.run_id == run.run_id)
         proposal = Proposal(

@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import httpx
 import pytest
@@ -15,15 +17,17 @@ from fragua import stacks
 from fragua.app.checks import Check, CheckClient, CheckState, CiResult, CiRun, CiWait, excerpt
 from fragua.app.credentials import save as save_credentials
 from fragua.app.pulls import FileChange, PullClient
+from fragua.app.tokens import TokenCache
 from fragua.cli import main as cli
-from fragua.coder.agent import Attempt, NewTests, Outcome, Status
+from fragua.coder.agent import Attempt, NewTests, Outcome, Status, Task
 from fragua.coder.verify import Verification
-from fragua.config.loader import FraguaConfig
-from fragua.config.models import Mode
+from fragua.config.loader import load_pinned
+from fragua.config.models import Mode, RepoEntry
 from fragua.errors import FraguaError
 from fragua.github import GitHubError, Issue
 from fragua.gitio import git
 from fragua.home import Home
+from fragua.modes.kill_switch import KillSwitch
 from fragua.proposals import Proposal
 from fragua.run import FAILED, LEASE_TTL, Job, renewing
 from fragua.state.store import Key, LeaseLost, WorkState
@@ -34,11 +38,17 @@ from fragua.work import (
     CI_PASSED,
     CI_TIMEOUT,
     DATA_CHANGE,
+    FIX,
+    NO_BUDGET,
+    NO_BUDGET_START,
+    NOT_FIXED,
     NOT_SOLVED,
     OPENED,
     RERUN,
     REVIEW,
     Coding,
+    NoBudget,
+    Retry,
     Solution,
     branch_for,
     for_github,
@@ -47,7 +57,7 @@ from fragua.work import (
     tree_changes,
 )
 from tests.conftest import commit_all, init_repo
-from tests.fakes import FakeClock, MemoryTraceSink
+from tests.fakes import FakeClock, FakeSwitchSource, MemoryTraceSink
 from tests.helpers import make_run
 from tests.test_app import TOKEN, FakeApi, credentials
 from tests.test_run import (
@@ -176,16 +186,45 @@ def solution(
     return Solution(proposal, repo, "main")
 
 
+def no_log(repo: str, check: Check) -> str:
+    return ""
+
+
 GREEN = CiRun(CiResult.PASSED, (Check("tests", CheckState.PASSED, "u"),))
 
 
-def coding(found: Solution, messages: list[str], *ci: CiRun) -> Coding:
-    def solve(job: Job) -> Solution:
+@dataclass
+class Fixes:
+    """Lo que devuelve el Coder en cada corrección, y con qué la pidieron."""
+
+    results: list[Solution | Exception] = field(default_factory=list[Solution | Exception])
+    asked: list[Retry] = field(default_factory=list[Retry])
+
+
+def coding(
+    found: Solution,
+    messages: list[str],
+    *ci: CiRun,
+    fixes: Fixes | None = None,
+    max_retries: int = 2,
+) -> Coding:
+    fixes = fixes or Fixes()
+
+    def solve(job: Job, retry: Retry | None) -> Solution:
         assert job.issue.number == 7
-        return found
+        if retry is None:
+            return found
+        fixes.asked.append(retry)
+        result = fixes.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def read_log(repo: str, check: Check) -> str:
+        return f"log de {check.name}"
 
     results = iter(ci or (GREEN,))
-    return Coding(solve, lambda repo, sha: next(results), messages.append)
+    return Coding(solve, lambda repo, sha: next(results), read_log, messages.append, max_retries)
 
 
 @pytest.mark.scenario("COD-001-S1")
@@ -222,6 +261,7 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         "pull": 12,
         "ci": "pasó",
         "flaky": False,
+        "retries": 0,
     }
     kinds = [e.data["kind"] for e in setup.sink.events if e.event == "effect_executed"]
     assert kinds == ["label", "label", "push", "pull_request", "comment", "label"]
@@ -265,11 +305,12 @@ def test_a_proposal_that_changes_data_gets_no_pr(setup: Setup, tmp_path: Path) -
 def test_a_failure_while_working_leaves_the_issue_to_a_person(setup: Setup, tmp_path: Path) -> None:
     config = config_with(tmp_path, Mode.NORMAL)
 
-    def broken(job: Job) -> Solution:
+    def broken(job: Job, retry: Retry | None) -> Solution:
         raise FraguaError("Docker no responde en C:\\Users\\ana\\secreto")
 
     assert setup.taker(
-        config, worker=Coding(broken, lambda repo, sha: GREEN, setup.messages.append)
+        config,
+        worker=Coding(broken, lambda repo, sha: GREEN, no_log, setup.messages.append),
     )(marking(7), config.repo(REPO))
     assert setup.writer.calls[2:] == [f"comentario: {FAILED}", "in-progress->needs-human-decision"]
     # El detalle, con rutas de la máquina, queda solo en la terminal.
@@ -644,14 +685,28 @@ def red(*checks: Check) -> CiRun:
     return CiRun(CiResult.FAILED, checks or (BAD,))
 
 
-def solved(setup: Setup, tmp_path: Path, *ci: CiRun) -> FraguaConfig:
+def solved(
+    setup: Setup, tmp_path: Path, *ci: CiRun, fixes: Fixes | None = None, max_retries: int = 2
+) -> tuple[Path, str]:
+    """Corre el trabajo con una propuesta aceptada; devuelve la copia y el árbol propuesto."""
     repo, base, tree = proposal_repo(tmp_path)
     config = config_with(tmp_path, Mode.NORMAL)
     found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
-    assert setup.taker(config, worker=coding(found, setup.messages, *ci))(
-        marking(7), config.repo(REPO)
-    )
-    return config
+    worker = coding(found, setup.messages, *ci, fixes=fixes, max_retries=max_retries)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    return repo, tree
+
+
+def corrected(tmp_path: Path, changes: dict[str, bytes] | None = None) -> Solution:
+    """Una corrección del Coder sobre la propuesta de `proposal_repo`."""
+    repo = tmp_path / "repo"
+    changes = changes or {"app.py": b"print(3)\n"}
+    for path, content in changes.items():
+        (repo / path).write_bytes(content)
+    commit_all(repo, "corrección")
+    tree = git(repo, "rev-parse", "HEAD^{tree}").strip()
+    base = git(repo, "rev-list", "--max-parents=0", "HEAD").strip()
+    return solution(repo, base, tree, Status.SOLVED, tuple(changes), "Faltaba el caso de @beto")
 
 
 def test_a_check_that_fails_once_is_run_again_without_changes(setup: Setup, tmp_path: Path) -> None:
@@ -671,9 +726,9 @@ def test_a_check_that_fails_once_is_run_again_without_changes(setup: Setup, tmp_
     assert (item.data["ci"], item.data["flaky"]) == ("pasó", True)
 
 
-def test_a_check_that_fails_twice_goes_to_a_person(setup: Setup, tmp_path: Path) -> None:
+def test_without_corrections_a_failing_ci_goes_to_a_person(setup: Setup, tmp_path: Path) -> None:
     lint = Check("lint de @ana", CheckState.FAILED, "https://github.com/org/tienda/runs/2")
-    solved(setup, tmp_path, red(), red(lint, OK))
+    solved(setup, tmp_path, red(), red(lint, OK), max_retries=0)
     assert setup.writer.calls[-2:] == [
         f"comentario: {OPENED.format(number=12)} {CI_FAILED}\n\n"
         "- lint de @\u200bana: https://github.com/org/tienda/runs/2",
@@ -682,6 +737,153 @@ def test_a_check_that_fails_twice_goes_to_a_person(setup: Setup, tmp_path: Path)
     item = setup.state.item(Key.of(REPO, 7))
     assert item is not None
     assert (item.state, item.data["reason"]) == ("needs-human-decision", "ci_failed")
+
+
+@pytest.mark.scenario("COD-003-S1")
+def test_a_failing_ci_is_corrected_by_the_coder_with_its_log(setup: Setup, tmp_path: Path) -> None:
+    fixes = Fixes()
+    lint = Check("lint", CheckState.FAILED, "https://github.com/org/tienda/runs/2")
+    repo, tree = proposal_repo_and_fix(tmp_path, fixes)
+    config = config_with(tmp_path, Mode.NORMAL)
+    found = solution(
+        repo, git(repo, "rev-parse", "HEAD~2").strip(), tree, Status.SOLVED, ("app.py",)
+    )
+    worker = coding(found, setup.messages, red(lint), red(lint), GREEN, fixes=fixes)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    calls = setup.writer.calls
+    assert calls[2:] == [
+        "commit en agent/7-sumar-el-descuento: Sumar el descuento (#7)",
+        "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
+        f"commit en agent/7-sumar-el-descuento: {RERUN}",
+        f"commit en agent/7-sumar-el-descuento: {FIX.format(number=7)}",
+        "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}\n\nCorrecciones:\n"
+        "1. Falló lint. El Coder lo corrigió: Faltaba el caso de @\u200bbeto",
+        "in-progress->needs-human-approval",
+    ]
+    # El Coder sigue desde lo que está en el PR, con el log de lo que falló.
+    assert fixes.asked == [Retry(tree, "Check `lint`:\nlog de lint")]
+    # La corrección sube solo lo que cambió respecto de la propuesta anterior.
+    assert [c.path for c in setup.writer.pushed[2]] == ["app.py"]
+    item = setup.state.item(Key.of(REPO, 7))
+    assert item is not None
+    assert (item.state, item.data["retries"], item.data["flaky"]) == (
+        "needs-human-approval",
+        1,
+        False,
+    )
+    retries = [e.data for e in setup.sink.events if e.event == "pr_retry"]
+    assert retries == [{"retry": 1, "checks": "lint"}]
+
+
+@pytest.mark.scenario("COD-003-S2")
+def test_when_corrections_run_out_the_issue_goes_to_a_person_with_the_history(
+    setup: Setup, tmp_path: Path
+) -> None:
+    fixes = Fixes()
+    repo, tree = proposal_repo_and_fix(tmp_path, fixes)
+    config = config_with(tmp_path, Mode.NORMAL)
+    found = solution(
+        repo, git(repo, "rev-parse", "HEAD~2").strip(), tree, Status.SOLVED, ("app.py",)
+    )
+    worker = coding(found, setup.messages, red(), red(), red(), fixes=fixes, max_retries=1)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    # Después de una corrección no se repite la CI sin cambios: falló por el código.
+    assert [c for c in setup.writer.calls if RERUN in c] == [
+        f"commit en agent/7-sumar-el-descuento: {RERUN}"
+    ]
+    assert setup.writer.calls[-2:] == [
+        f"comentario: {OPENED.format(number=12)} {CI_FAILED}\n\n- lint: u\n\nCorrecciones:\n"
+        "1. Falló lint. El Coder lo corrigió: Faltaba el caso de @\u200bbeto",
+        "in-progress->needs-human-decision",
+    ]
+    item = setup.state.item(Key.of(REPO, 7))
+    assert item is not None
+    assert (item.data["reason"], item.data["retries"]) == ("ci_failed", 1)
+
+
+@pytest.mark.parametrize(
+    ("result", "text", "reason"),
+    [
+        ("sin-cambios", NOT_FIXED, "not_fixed"),
+        ("mismo-árbol", NOT_FIXED, "not_fixed"),
+        ("sin-presupuesto", NO_BUDGET, "no_budget"),
+    ],
+)
+def test_a_correction_that_does_not_happen_goes_to_a_person(
+    setup: Setup, tmp_path: Path, result: str, text: str, reason: str
+) -> None:
+    repo, base, tree = proposal_repo(tmp_path)
+    same = solution(repo, base, tree, Status.SOLVED, ("app.py",))
+    outcome: Solution | Exception = {
+        "sin-cambios": solution(repo, base, tree, Status.NO_CHANGES, ()),
+        "mismo-árbol": same,
+        "sin-presupuesto": NoBudget("no queda"),
+    }[result]
+    config = config_with(tmp_path, Mode.NORMAL)
+    worker = coding(same, setup.messages, red(), red(), fixes=Fixes([outcome]))
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    assert setup.writer.calls[-2].startswith(f"comentario: {OPENED.format(number=12)} {text}")
+    assert setup.writer.calls[-1] == "in-progress->needs-human-decision"
+    assert not any(FIX.format(number=7) in call for call in setup.writer.calls)
+    item = setup.state.item(Key.of(REPO, 7))
+    assert item is not None
+    assert item.data["reason"] == reason
+
+
+def test_a_correction_that_changes_data_is_not_pushed(setup: Setup, tmp_path: Path) -> None:
+    fixes = Fixes()
+    repo, base, tree = proposal_repo(tmp_path)
+    fixes.results.append(corrected(tmp_path, {"db.sql": b"DROP TABLE x;\n"}))
+    config = config_with(tmp_path, Mode.NORMAL)
+    found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
+    worker = coding(found, setup.messages, red(), red(), fixes=fixes)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    assert setup.writer.calls[-2] == (
+        f"comentario: {DATA_CHANGE.format(files='`db.sql`', repo=REPO)}"
+    )
+    assert not any(FIX.format(number=7) in call for call in setup.writer.calls)
+
+
+def test_no_budget_for_the_issue_is_not_an_error(setup: Setup, tmp_path: Path) -> None:
+    config = config_with(tmp_path, Mode.NORMAL)
+
+    def none_left(job: Job, retry: Retry | None) -> Solution:
+        raise NoBudget("no queda presupuesto")
+
+    worker = Coding(none_left, lambda repo, sha: GREEN, no_log, setup.messages.append)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    assert setup.writer.calls[2:] == [
+        f"comentario: {NO_BUDGET_START}",
+        "in-progress->needs-human-decision",
+    ]
+    assert "work_failed" not in [event.event for event in setup.sink.events]
+
+
+def test_a_second_correction_continues_from_the_first(setup: Setup, tmp_path: Path) -> None:
+    fixes = Fixes()
+    repo, tree = proposal_repo_and_fix(tmp_path, fixes)
+    first = fixes.results[0]
+    assert isinstance(first, Solution)
+    fixes.results.append(corrected(tmp_path, {"app.py": b"print(4)\n"}))
+    config = config_with(tmp_path, Mode.NORMAL)
+    base = git(repo, "rev-parse", "HEAD~3").strip()
+    found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
+    lint = Check("lint", CheckState.FAILED, "u")
+    failing = red(lint, OK)
+    worker = coding(found, setup.messages, failing, failing, failing, GREEN, fixes=fixes)
+    assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
+    first_tree = first.proposal.outcome.attempts[-1].tree
+    assert [retry.tree for retry in fixes.asked] == [tree, first_tree]
+    # Solo se leen los logs de los checks que fallaron.
+    assert all(retry.ci_log == "Check `lint`:\nlog de lint" for retry in fixes.asked)
+    assert setup.writer.calls[-1] == "in-progress->needs-human-approval"
+
+
+def proposal_repo_and_fix(tmp_path: Path, fixes: Fixes) -> tuple[Path, str]:
+    repo, _, tree = proposal_repo(tmp_path)
+    fixes.results.append(corrected(tmp_path))
+    return repo, tree
 
 
 def test_ci_that_never_finishes_goes_to_a_person(setup: Setup, tmp_path: Path) -> None:
@@ -718,6 +920,115 @@ def test_an_empty_commit_reuses_the_tree() -> None:
 # CLI
 
 
+def test_run_uses_the_configured_number_of_corrections(
+    home: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configured(home, NORMAL)
+    policies = home.config / "global_policies.yaml"
+    text = policies.read_text(encoding="utf-8").replace("max_pr_retries: 2", "max_pr_retries: 0")
+    policies.write_text(text, encoding="utf-8")
+    commit_all(home.config, "sin correcciones")
+    save_credentials(home.secrets, credentials())
+    repo, base, tree = proposal_repo(tmp_path)
+    found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
+    api = run_api()
+    for (method, path), reply in git_api().routes.items():
+        api.on(method, path, reply)
+    api.on("DELETE", f"{ISSUES}/7/labels/in-progress", httpx.Response(200, json=[]))
+    api.on("GET", f"{COMMITS}/commit1/check-runs", runs(run_json(1, "tests", "failure")))
+    api.on("GET", f"{COMMITS}/commit1/status", httpx.Response(200, json={"statuses": []}))
+    api.on("GET", "/repos/org/tienda/actions/jobs/1/logs", httpx.Response(200, content=b"x"))
+    monkeypatch.setattr(cli, "_http", api.client)
+    asked: list[Retry | None] = []
+
+    def solver(*args: object) -> Callable[[Job, Retry | None], Solution]:
+        def solve(job: Job, retry: Retry | None) -> Solution:
+            asked.append(retry)
+            return found
+
+        return solve
+
+    monkeypatch.setattr(cli, "_solver", solver)
+    result = CliRunner().invoke(cli.app, ["run", "--once"])
+    assert result.exit_code == 0, f"{result.output}{result.exception}"
+    assert asked == [None]
+    comment = [r for r in api.seen if r.url.path == f"{ISSUES}/7/comments"][-1]
+    assert CI_FAILED in json.loads(comment.content)["body"]
+
+
+def connected_repo(home: Home) -> RepoEntry:
+    configured(
+        home,
+        f"  - {{ name: {REPO}, stack: python, mode: normal, allowed_users: [ana], "
+        "test_command: pytest }\n",
+    )
+    home.source_of(REPO).mkdir(parents=True)
+    return load_pinned(home.config).config.repo(REPO)
+
+
+def fake_job(repo: RepoEntry) -> Job:
+    return cast(Job, SimpleNamespace(repo=repo, issue=SimpleNamespace(number=7)))
+
+
+def solver_for(home: Home, api: FakeApi) -> Callable[[Job, Retry | None], Solution]:
+    switch = KillSwitch([FakeSwitchSource()])
+
+    def token(repo: str) -> str:
+        return TOKEN
+
+    tokens = cast(TokenCache, token)
+    return cli._solver(api.client(), tokens, home.config, switch, home.state, "central", 15)  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_correction_starts_the_coder_from_the_proposal_in_the_pr(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = connected_repo(home)
+    api = FakeApi()
+    api.on(
+        "GET",
+        "/repos/org/tienda/issues/7",
+        httpx.Response(200, json={"title": "t", "body": "b", "state": "open", "comments": 0}),
+    )
+    seen: list[tuple[str, str | None]] = []
+
+    def propose(*args: object, **options: object) -> Outcome:
+        task = cast(Task, args[3])
+        seen.append((task.ci_log, cast(str | None, args[6] if len(args) > 6 else None)))
+        return Outcome(Status.NO_CHANGES, "nada", "", (), ())
+
+    def nothing(*args: object) -> None:
+        return None
+
+    def base_commit(*args: object) -> str:
+        return "base1"
+
+    monkeypatch.setattr(cli, "_prepare_docker", nothing)
+    monkeypatch.setattr(cli, "update_source", base_commit)
+    monkeypatch.setattr(cli, "propose", propose)
+    solve = solver_for(home, api)
+    solve(fake_job(entry), None)
+    found = solve(fake_job(entry), Retry("arbol1", "FAILED x"))
+    assert seen == [("", None), ("FAILED x", "arbol1")]
+    assert found.base_branch == "main"
+    # Cada corrección queda guardada como propuesta local, como las de `try`.
+    assert len(list(home.proposals.rglob("propuesta.json"))) == 2
+
+
+def test_no_budget_for_the_issue_is_reported_as_such(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = connected_repo(home)
+    empty = SimpleNamespace(levels=[SimpleNamespace(remaining=Decimal(0))])
+
+    def exhausted(*args: object) -> SimpleNamespace:
+        return empty
+
+    monkeypatch.setattr(cli, "evaluate", exhausted)
+    with pytest.raises(NoBudget, match="no queda presupuesto"):
+        solver_for(home, FakeApi())(fake_job(entry), None)
+
+
 def test_run_opens_a_draft_pr_for_a_marked_issue(
     home: Home, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -733,8 +1044,8 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     api.on("GET", f"{COMMITS}/commit1/status", httpx.Response(200, json={"statuses": []}))
     monkeypatch.setattr(cli, "_http", api.client)
 
-    def solver(*args: object) -> Callable[[Job], Solution]:
-        return lambda job: found
+    def solver(*args: object) -> Callable[[Job, Retry | None], Solution]:
+        return lambda job, retry: found
 
     monkeypatch.setattr(cli, "_solver", solver)
     result = CliRunner().invoke(cli.app, ["run", "--once"])

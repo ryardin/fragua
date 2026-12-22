@@ -161,7 +161,9 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
 
 - **Si la propuesta pasa los tests**, Fragua abre un PR en borrador desde la rama `agent/<número>-<título>`, con el informe y `Closes #<número>`, y espera la CI del repo sobre ese commit:
   - **Si pasa, o si el repo no tiene CI**, pasa el issue a `needs-human-approval`. Revisalo e integralo vos: Fragua nunca integra.
-  - **Si falla**, la vuelve a correr una vez con un commit vacío, por si es un test inestable. Si esa vez pasa, lo avisa en el issue. Si falla de nuevo, o si no termina en una hora (`--ci-timeout`), deja el issue en `needs-human-decision` con los checks que fallaron.
+  - **Si falla**, la vuelve a correr una vez con un commit vacío, por si es un test inestable. Si esa vez pasa, lo avisa en el issue.
+  - **Si falla de nuevo**, el Coder lee el log de lo que falló y corrige su propuesta en un commit nuevo del PR. Lo intenta hasta 2 veces (`coder.max_pr_retries` en `global_policies.yaml`), dentro del mismo límite de gasto del issue.
+  - **Si no lo logra, se agota el presupuesto o la CI no termina en una hora** (`--ci-timeout`), deja el issue en `needs-human-decision` con los checks que fallaron y la historia de las correcciones.
 - **Si no lo logra**, comenta el informe en el issue y lo pasa a `needs-human-decision`.
 - **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
 

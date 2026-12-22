@@ -51,10 +51,15 @@ def _clean(path: str) -> str:
 
 
 class Draft:
-    def __init__(self, source: Path, commit: str) -> None:
+    def __init__(self, source: Path, commit: str, start: str | None = None) -> None:
+        """`start`: una propuesta anterior desde la que seguir; sin ella, la versión original."""
         self.source = source
         self.base = git(source, "rev-parse", "--verify", f"{commit}^{{tree}}").strip()
-        self.tree = self.base
+        self.tree = (
+            git(source, "rev-parse", "--verify", f"{start}^{{tree}}").strip()
+            if start
+            else self.base
+        )
         self._codegen = self._read_codegen()
 
     def _read_codegen(self) -> CodegenFile | None:
