@@ -9,26 +9,36 @@
 Con el PR abierto, Fragua espera la CI del repo. Si falla, la repite una vez sin cambios, por si
 hay un test inestable. Si sigue fallando, el Coder la corrige con el log, hasta `max_pr_retries`
 veces; cada corrección es un commit nuevo en el PR.
+
+Después de cada paso queda un checkpoint. Si Fragua se detiene, al volver retoma desde ahí: el
+Coder sigue con su cambio a medias, o el PR se pone al día con la base y se verifica de nuevo
+antes de seguir. Si ya no aplica o no pasa la verificación, el Coder lo corrige como con la CI.
 """
 
 import re
+import tempfile
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from fragua import stacks
 from fragua.app.checks import Check, CiResult, CiRun
-from fragua.app.pulls import FileChange
+from fragua.app.pulls import FileChange, PullState
+from fragua.coder.agent import Previous
 from fragua.coder.agent import Status as Result
-from fragua.errors import FraguaError
-from fragua.gitio import git, git_bytes
+from fragua.coder.tools import tail
+from fragua.coder.verify import Verification
+from fragua.errors import Cancelled, FraguaError
+from fragua.gitio import GitError, git, git_bytes
 from fragua.proposals import Proposal, printable, render
 from fragua.run import Job
 from fragua.state.labels import Status
+from fragua.state.store import Checkpoint
 
 _SLUG_LENGTH: Final = 40
 _MAX_BODY: Final = 60_000
@@ -41,11 +51,14 @@ class NoBudget(FraguaError):
 
 @dataclass(frozen=True)
 class Retry:
-    """Lo que necesita el Coder para corregir su propuesta después de una falla de la CI."""
+    """El Coder vuelve sobre su trabajo: lo corrige, lo sigue o lo rehace."""
 
-    tree: str
-    """La propuesta anterior, tal como está en el PR."""
-    ci_log: str
+    base: str
+    """La versión del repo sobre la que trabaja."""
+    tree: str | None
+    """Desde dónde sigue: su propuesta anterior sobre `base`, o None para empezar de `base`."""
+    previous: Previous
+    evidence: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,10 +162,136 @@ def _names(run: CiRun) -> str:
     return ", ".join(printable(check.name) for check in run.failed[:_LISTED_CHECKS])
 
 
+UPDATE: Final = "Actualizar con {branch}"
+REDO: Final = "Rehacer sobre la versión actual de {branch} (#{number})"
+PULL_MERGED: Final = "El PR #{number} se integró mientras Fragua estaba detenida."
+PULL_CLOSED: Final = (
+    "El PR #{number} se cerró sin integrar mientras Fragua estaba detenida. "
+    "Lo deja para que decida una persona."
+)
+STALE_NO_RETRIES: Final = (
+    "El repo cambió mientras Fragua estaba detenida y la propuesta ya no sirve sobre la versión "
+    "actual, pero no quedan correcciones (`coder.max_pr_retries`). "
+    "Lo deja para que decida una persona."
+)
+STALE_NOT_FIXED: Final = (
+    "El repo cambió mientras Fragua estaba detenida, la propuesta ya no sirve sobre la versión "
+    "actual y el Coder no logró rehacerla. Lo deja para que decida una persona."
+)
+STALE_NO_BUDGET: Final = (
+    "El repo cambió mientras Fragua estaba detenida y se agotó el presupuesto de este issue antes "
+    "de rehacer la propuesta. Lo deja para que decida una persona."
+)
+_IDENTITY: Final = {
+    "GIT_AUTHOR_NAME": "Fragua",
+    "GIT_AUTHOR_EMAIL": "fragua@localhost",
+    "GIT_COMMITTER_NAME": "Fragua",
+    "GIT_COMMITTER_EMAIL": "fragua@localhost",
+}
+
+
+class Phase(StrEnum):
+    CODING = "coding"
+    """El Coder trabajaba y todavía no había PR."""
+    PULL = "pull"
+    """El PR estaba abierto: esperando la CI o corrigiéndola."""
+
+
+class Saved(BaseModel):
+    """El checkpoint de un issue: lo justo para retomarlo sin la memoria de la corrida."""
+
+    version: Literal[1] = 1
+    phase: Phase
+    base: str
+    """Commit de la base sobre el que está hecha la propuesta."""
+    base_branch: str
+    tree: str
+    """La propuesta, como árbol de la copia del repo."""
+    diff: str
+    """La misma propuesta como diff, por si la copia ya no tiene el árbol."""
+    title: str = ""
+    branch: str = ""
+    commit: str = ""
+    """Último commit del PR."""
+    pull: int = 0
+    opened: str = ""
+    retries: int = 0
+    history: list[str] = []
+
+
+def _load(checkpoint: Checkpoint | None) -> Saved | None:
+    if checkpoint is None or not checkpoint.data:
+        return None
+    try:
+        return Saved.model_validate(checkpoint.data)
+    except ValidationError:
+        # De otra versión de Fragua o dañado: se empieza desde el issue.
+        return None
+
+
+def _exists(source: Path, name: str) -> bool:
+    try:
+        git(source, "cat-file", "-e", name)
+    except GitError:
+        return False
+    return True
+
+
+def tree_of(source: Path, commit: str) -> str:
+    return git(source, "rev-parse", f"{commit}^{{tree}}").strip()
+
+
+def patch(source: Path, base: str, tree: str) -> str:
+    """La propuesta como diff de `git apply`, igual en cualquier máquina."""
+    options = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "--binary")
+    prefixes = ("--src-prefix=a/", "--dst-prefix=b/")
+    return git_bytes(source, "diff", *options, *prefixes, base, tree, "--").decode()
+
+
+def _applied(source: Path, base: str, diff: str) -> str | None:
+    with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
+        env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+        try:
+            git(source, "read-tree", base, env=env)
+            git_bytes(source, "apply", "--cached", "--binary", env=env, stdin=diff.encode())
+        except GitError:
+            return None
+        return git(source, "write-tree", env=env).strip()
+
+
+def rebase(source: Path, old: str, new: str, tree: str, diff: str) -> str | None:
+    """La propuesta hecha sobre `old`, aplicada sobre `new`. None si hay conflictos.
+
+    Si la copia ya no tiene el árbol de la propuesta, la rearma con el diff.
+    """
+    if not _exists(source, f"{old}^{{commit}}"):
+        return None
+    found = tree if _exists(source, f"{tree}^{{tree}}") else _applied(source, old, diff)
+    if found is None or old == new:
+        return found
+    proposal = git(source, "commit-tree", found, "-p", old, "-m", "propuesta", env=_IDENTITY)
+    merged = git_bytes(
+        source,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        f"--merge-base={old}",
+        new,
+        proposal.strip(),
+        accept=(0, 1),
+    )
+    lines = merged.decode().split()
+    # Sin conflictos, la única línea es el árbol; con conflictos le siguen los archivos.
+    return lines[0] if len(lines) == 1 else None
+
+
 @dataclass
 class _Pull:
-    """El PR abierto y su último commit."""
+    """El PR abierto, su último commit y cómo llegó hasta ahí."""
 
+    base: str
+    base_branch: str
+    title: str
     branch: str
     commit: str
     tree: str
@@ -161,30 +300,115 @@ class _Pull:
     """Cómo empieza cada comentario: "Fragua abrió el PR #n en borrador"."""
     retries: int = 0
     history: list[str] = field(default_factory=list[str])
+    source: Path | None = None
+    """La copia del repo de esta corrida. None recién retomado, hasta que se actualiza."""
+    diff: str = ""
 
-    def record(self, ci: CiRun) -> dict[str, JsonValue]:
+    @classmethod
+    def of(cls, saved: Saved) -> "_Pull":
+        return cls(
+            saved.base,
+            saved.base_branch,
+            saved.title,
+            saved.branch,
+            saved.commit,
+            saved.tree,
+            saved.pull,
+            saved.opened,
+            saved.retries,
+            list(saved.history),
+            diff=saved.diff,
+        )
+
+    def saved(self) -> Saved:
+        if self.source is not None:
+            self.diff = patch(self.source, tree_of(self.source, self.base), self.tree)
+        return Saved(
+            phase=Phase.PULL,
+            base=self.base,
+            base_branch=self.base_branch,
+            tree=self.tree,
+            diff=self.diff,
+            title=self.title,
+            branch=self.branch,
+            commit=self.commit,
+            pull=self.number,
+            opened=self.opened,
+            retries=self.retries,
+            history=list(self.history),
+        )
+
+    def record(self, ci: CiRun | None) -> dict[str, JsonValue]:
         return {
             "pull": self.number,
             "branch": self.branch,
             "commit": self.commit,
-            "ci": ci.result.value,
+            "ci": ci.result.value if ci else None,
             "retries": self.retries,
         }
+
+
+def _unavailable(*args: object) -> object:
+    raise FraguaError("esta corrida no puede retomar trabajo")
 
 
 @dataclass(frozen=True)
 class Coding:
     solve: Callable[[Job, Retry | None], Solution]
-    """Corre el Coder: desde el issue, o corrigiendo la propuesta anterior."""
+    """Corre el Coder: desde el issue, o volviendo sobre su trabajo anterior."""
     wait_ci: Callable[[str, str], CiRun]
     """Espera la CI del repo sobre un commit y dice cómo terminó."""
     read_log: Callable[[str, Check], str]
     notify: Callable[[str], None]
     max_retries: int = 2
+    latest: Callable[[Job], tuple[Path, str]] = _unavailable  # pyright: ignore[reportAssignmentType]
+    """Actualiza la copia del repo: dónde está y el commit actual de la base."""
+    verify: Callable[[Job, str, str], Verification] = _unavailable  # pyright: ignore[reportAssignmentType]
+    """Verifica una propuesta (un árbol) sobre un commit de la base, sin el modelo."""
 
     def work(self, job: Job) -> None:
+        self._start(job, None)
+
+    def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        saved = _load(checkpoint)
+        where = f"{job.repo.name}#{job.issue.number}"
+        if saved is None:
+            self.notify(f"{where}: no había avance guardado; empiezo desde el issue.")
+            self._start(job, None)
+            return
+        if saved.phase is Phase.CODING:
+            source, head = self.latest(job)
+            tree = rebase(source, saved.base, head, saved.tree, saved.diff)
+            self.notify(f"{where}: el Coder sigue desde donde quedó…")
+            if tree is None:
+                self._start(job, Retry(head, None, Previous.CONFLICT, saved.diff))
+            else:
+                self._start(job, Retry(head, tree, Previous.PAUSED))
+            return
+        state = _Pull.of(saved)
+        issue = job.issue
+        match issue.pull_state(state.number):
+            case PullState.MERGED:
+                issue.comment(PULL_MERGED.format(number=state.number))
+                issue.move(Status.IN_PROGRESS, Status.DONE)
+                issue.save(Status.DONE, {**state.record(None), "reason": "merged"})
+                self.notify(f"{where}: el PR #{state.number} ya se integró.")
+                return
+            case PullState.CLOSED:
+                issue.comment(PULL_CLOSED.format(number=state.number))
+                self._to_person(
+                    job, {**state.record(None), "reason": "pull_closed"}, "se cerró el PR"
+                )
+                return
+            case PullState.OPEN:
+                pass
+        self.notify(f"{where}: retomo el PR #{state.number}…")
+        if self._catch_up(job, state):
+            self._follow(job, state, rerun=True)
+
+    def _start(self, job: Job, retry: Retry | None) -> None:
         try:
-            solution = self.solve(job, None)
+            solution = self.solve(job, retry)
         except NoBudget:
             job.issue.comment(NO_BUDGET_START)
             self._to_person(job, {"reason": "no_budget"}, "no queda presupuesto")
@@ -192,6 +416,17 @@ class Coding:
         proposal = solution.proposal
         outcome = proposal.outcome
         issue = job.issue
+        if isinstance(outcome.error, Cancelled):
+            if outcome.tree and outcome.tree != tree_of(solution.source, proposal.commit):
+                saved = Saved(
+                    phase=Phase.CODING,
+                    base=proposal.commit,
+                    base_branch=solution.base_branch,
+                    tree=outcome.tree,
+                    diff=outcome.diff,
+                )
+                issue.keep(saved.model_dump(mode="json"))
+            raise KeyboardInterrupt
         report = render(proposal)
         if outcome.status is not Result.SOLVED:
             issue.comment(for_github(f"{NOT_SOLVED}\n\n{report}"))
@@ -199,7 +434,7 @@ class Coding:
             return
         if self._changes_data(job, outcome.files, {}):
             return
-        base_tree = git(solution.source, "rev-parse", f"{proposal.commit}^{{tree}}").strip()
+        base_tree = tree_of(solution.source, proposal.commit)
         tree = outcome.attempts[-1].tree
         title = printable(" ".join(proposal.issue.title.split()))
         branch = branch_for(issue.number, title)
@@ -211,24 +446,45 @@ class Coding:
             tree_changes(solution.source, base_tree, tree),
             outcome.diff,
         )
-        ending = f"\nCloses #{issue.number}\n"
-        pull = issue.open_draft(branch, solution.base_branch, title, for_github(report, ending))
+        pull = issue.open_draft(
+            branch, solution.base_branch, title, for_github(report, _closes(issue.number))
+        )
         draft = "" if pull.draft else " (el repo no admite borradores: quedó como PR común)"
         self.notify(f"Abrí el PR {pull.url}{draft}. Espero la CI del repo…")
         opened = (UPDATED if pull.reused else OPENED).format(number=pull.number)
-        state = _Pull(branch, commit, tree, pull.number, opened)
-        ci, flaky = self._wait(job, state, rerun=True)
+        state = _Pull(
+            proposal.commit,
+            solution.base_branch,
+            title,
+            branch,
+            commit,
+            tree,
+            pull.number,
+            opened,
+            source=solution.source,
+        )
+        self._keep(job, state)
+        self._follow(job, state, rerun=True)
+
+    def _follow(self, job: Job, state: _Pull, *, rerun: bool) -> None:
+        """Con el PR abierto: espera la CI, la corrige si hace falta y termina."""
+        issue = job.issue
+        ci, flaky = self._wait(job, state, rerun=rerun)
         while ci.result is CiResult.FAILED:
             if state.retries >= self.max_retries:
                 self._give_up(job, state, ci, CI_FAILED, "ci_failed")
                 return
-            fixed = self._fix(job, state, ci)
-            if fixed is None:
-                return
-            # El cuerpo del PR pasa a ser el informe de la corrección.
-            issue.open_draft(
-                branch, solution.base_branch, title, for_github(render(fixed.proposal), ending)
+            self.notify(
+                f"La CI falló. El Coder lo corrige con el log "
+                f"(corrección {state.retries + 1} de {self.max_retries})…"
             )
+            logs = "\n\n".join(
+                f"Check `{check.name}`:\n{self.read_log(job.repo.name, check)}"
+                for check in ci.failed[:_LOGGED_CHECKS]
+            )
+            retry = Retry(state.base, state.tree, Previous.CI, logs)
+            if not self._correct(job, state, retry, f"Falló {_names(ci)}.", ci):
+                return
             ci, _ = self._wait(job, state, rerun=False)
         if ci.result is CiResult.TIMEOUT:
             self._give_up(job, state, ci, CI_TIMEOUT, "ci_timeout")
@@ -240,6 +496,9 @@ class Coding:
         issue.save(Status.NEEDS_HUMAN_APPROVAL, {**state.record(ci), "flaky": flaky})
         self.notify(f"{job.repo.name}#{issue.number}: {note} Queda para que lo revises.")
 
+    def _keep(self, job: Job, state: _Pull) -> None:
+        job.issue.keep(state.saved().model_dump(mode="json"))
+
     def _wait(self, job: Job, state: _Pull, *, rerun: bool) -> tuple[CiRun, bool]:
         """Espera la CI. Con `rerun`, si falla la repite una vez: puede ser un test inestable."""
         ci = self.wait_ci(job.repo.name, state.commit)
@@ -247,6 +506,7 @@ class Coding:
             return ci, False
         self.notify("La CI falló. La vuelvo a correr una vez, sin cambios…")
         state.commit = job.issue.push(state.branch, state.commit, state.tree, RERUN, (), "")
+        self._keep(job, state)
         first, ci = ci, self.wait_ci(job.repo.name, state.commit)
         flaky = ci.result is CiResult.PASSED
         if flaky:
@@ -254,44 +514,96 @@ class Coding:
             job.issue.run.emit("ci_flaky", {"checks": failing[:_LISTED_CHECKS]})
         return ci, flaky
 
-    def _fix(self, job: Job, state: _Pull, ci: CiRun) -> Solution | None:
-        """Una corrección del Coder con el log de la CI. None si no la logró: ya se avisó."""
+    def _catch_up(self, job: Job, state: _Pull) -> bool:
+        """Al retomar un PR: lo aplica sobre la base actual y lo verifica antes de seguir.
+
+        False si no se pudo y ya quedó para una persona.
+        """
+        source, head = self.latest(job)
+        state.source = source
+        rebased = rebase(source, state.base, head, state.tree, state.diff)
+        if rebased is not None:
+            verification = self.verify(job, head, rebased)
+            if verification.accepted:
+                if head != state.base:
+                    head_tree = tree_of(source, head)
+                    state.commit = job.issue.push(
+                        state.branch,
+                        state.commit,
+                        head_tree,
+                        UPDATE.format(branch=state.base_branch),
+                        tree_changes(source, head_tree, rebased),
+                        patch(source, head_tree, rebased),
+                        merge=head,
+                    )
+                    state.base, state.tree = head, rebased
+                    self._keep(job, state)
+                return True
+            retry = Retry(head, rebased, Previous.STALE, tail(verification.output))
+            note = "Sobre la versión actual del repo, la verificación falló."
+        else:
+            retry = Retry(head, None, Previous.CONFLICT, state.diff)
+            note = "La propuesta ya no aplicaba sobre la versión actual del repo."
+        if state.retries >= self.max_retries:
+            self._give_up(job, state, None, STALE_NO_RETRIES, "stale")
+            return False
+        self.notify(
+            f"{note} El Coder lo corrige (corrección {state.retries + 1} de {self.max_retries})…"
+        )
+        return self._correct(job, state, retry, note, None)
+
+    def _correct(self, job: Job, state: _Pull, retry: Retry, note: str, ci: CiRun | None) -> bool:
+        """Una corrección del Coder, como commit nuevo del PR. False si no la logró: ya se avisó."""
         issue = job.issue
         state.retries += 1
-        state.history.append(f"{state.retries}. Falló {_names(ci)}.")
-        self.notify(
-            f"La CI falló. El Coder lo corrige con el log "
-            f"(corrección {state.retries} de {self.max_retries})…"
-        )
-        issue.run.emit("pr_retry", {"retry": state.retries, "checks": _names(ci)})
-        logs = "\n\n".join(
-            f"Check `{check.name}`:\n{self.read_log(job.repo.name, check)}"
-            for check in ci.failed[:_LOGGED_CHECKS]
-        )
+        state.history.append(f"{state.retries}. {note}")
+        event: dict[str, JsonValue] = {"retry": state.retries, "previous": retry.previous.value}
+        if ci:
+            event["checks"] = _names(ci)
+        issue.run.emit("pr_retry", event)
+        stale = retry.previous is not Previous.CI
         try:
-            fixed = self.solve(job, Retry(state.tree, logs))
+            fixed = self.solve(job, retry)
         except NoBudget:
-            self._give_up(job, state, ci, NO_BUDGET, "no_budget")
-            return None
+            self._give_up(job, state, ci, STALE_NO_BUDGET if stale else NO_BUDGET, "no_budget")
+            return False
         outcome = fixed.proposal.outcome
-        tree = outcome.attempts[-1].tree if outcome.attempts else state.tree
-        if outcome.status is not Result.SOLVED or tree == state.tree:
-            self._give_up(job, state, ci, NOT_FIXED, "not_fixed")
-            return None
+        if isinstance(outcome.error, Cancelled):
+            # El checkpoint sigue siendo el de antes de la corrección: se retoma desde ahí.
+            raise KeyboardInterrupt
+        source = fixed.source
+        start = retry.tree or tree_of(source, retry.base)
+        tree = outcome.attempts[-1].tree if outcome.attempts else start
+        if outcome.status is not Result.SOLVED or tree == start:
+            self._give_up(job, state, ci, STALE_NOT_FIXED if stale else NOT_FIXED, "not_fixed")
+            return False
         if self._changes_data(job, outcome.files, state.record(ci)):
-            return None
+            return False
+        moved = retry.base != state.base
+        # Si la base cambió, el commit también la trae: el PR queda al día con ella.
+        on = tree_of(source, retry.base) if moved else state.tree
+        message = REDO if stale else FIX
         state.commit = issue.push(
             state.branch,
             state.commit,
-            state.tree,
-            FIX.format(number=issue.number),
-            tree_changes(fixed.source, state.tree, tree),
+            on,
+            message.format(branch=state.base_branch, number=issue.number),
+            tree_changes(source, on, tree),
             outcome.diff,
+            merge=retry.base if moved else None,
         )
-        state.tree = tree
+        state.base, state.tree, state.source = retry.base, tree, source
         summary = " ".join(outcome.detail.split())[:_FIX_SUMMARY]
         state.history[-1] += f" El Coder lo corrigió: {summary}"
-        return fixed
+        # El cuerpo del PR pasa a ser el informe de la corrección.
+        issue.open_draft(
+            state.branch,
+            state.base_branch,
+            state.title,
+            for_github(render(fixed.proposal), _closes(issue.number)),
+        )
+        self._keep(job, state)
+        return True
 
     def _changes_data(self, job: Job, files: tuple[str, ...], record: dict[str, JsonValue]) -> bool:
         data = stacks.changes_data(files)
@@ -302,16 +614,21 @@ class Coding:
         self._to_person(job, {**record, "reason": "data_change"}, "cambia datos o el esquema")
         return True
 
-    def _give_up(self, job: Job, state: _Pull, ci: CiRun, text: str, reason: str) -> None:
-        listing = f"\n\n{_failed_checks(ci)}" if ci.failed else ""
+    def _give_up(self, job: Job, state: _Pull, ci: CiRun | None, text: str, reason: str) -> None:
+        listing = f"\n\n{_failed_checks(ci)}" if ci and ci.failed else ""
         history = f"\n\nCorrecciones:\n{_history(state)}" if state.history else ""
         job.issue.comment(for_github(f"{state.opened} {text}{listing}{history}"))
-        self._to_person(job, {**state.record(ci), "reason": reason}, "la CI no pasa")
+        why = "la CI no pasa" if ci else "la propuesta ya no sirve"
+        self._to_person(job, {**state.record(ci), "reason": reason}, why)
 
     def _to_person(self, job: Job, record: dict[str, JsonValue], why: str) -> None:
         job.issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_DECISION)
         job.issue.save(Status.NEEDS_HUMAN_DECISION, record)
         self.notify(f"{job.repo.name}#{job.issue.number}: {why}; queda para una persona.")
+
+
+def _closes(number: int) -> str:
+    return f"\nCloses #{number}\n"
 
 
 def _history(state: _Pull) -> str:

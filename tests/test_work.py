@@ -19,7 +19,8 @@ from fragua.app.credentials import save as save_credentials
 from fragua.app.pulls import FileChange, PullClient
 from fragua.app.tokens import TokenCache
 from fragua.cli import main as cli
-from fragua.coder.agent import Attempt, NewTests, Outcome, Status, Task
+from fragua.coder.agent import Attempt, NewTests, Outcome, Previous, Status, Task
+from fragua.coder.propose import Project
 from fragua.coder.verify import Verification
 from fragua.config.loader import load_pinned
 from fragua.config.models import Mode, RepoEntry
@@ -30,7 +31,7 @@ from fragua.home import Home
 from fragua.modes.kill_switch import KillSwitch
 from fragua.proposals import Proposal
 from fragua.run import FAILED, LEASE_TTL, Job, renewing
-from fragua.state.store import Key, LeaseLost, WorkState
+from fragua.state.store import Checkpoint, Key, LeaseLost, WorkState
 from fragua.work import (
     CI_FAILED,
     CI_FLAKY,
@@ -68,6 +69,7 @@ from tests.test_run import (
     Setup,
     config_with,
     configured,
+    docker_clean,  # noqa: F401  # pyright: ignore[reportUnusedImport] - fixture automática
     marking,
     model_ready,  # noqa: F401  # pyright: ignore[reportUnusedImport] - fixture automática
     run_api,
@@ -358,6 +360,9 @@ class Slow:
             self.setup.clock.advance(LEASE_TTL - timedelta(minutes=1))
             threading.Event().wait(0.2)
         job.issue.comment("terminé")
+
+    def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        self.work(job)
 
 
 def test_a_long_job_keeps_its_issue(setup: Setup, tmp_path: Path) -> None:
@@ -762,7 +767,9 @@ def test_a_failing_ci_is_corrected_by_the_coder_with_its_log(setup: Setup, tmp_p
         "in-progress->needs-human-approval",
     ]
     # El Coder sigue desde lo que está en el PR, con el log de lo que falló.
-    assert fixes.asked == [Retry(tree, "Check `lint`:\nlog de lint")]
+    assert fixes.asked == [
+        Retry(found.proposal.commit, tree, Previous.CI, "Check `lint`:\nlog de lint")
+    ]
     # La corrección sube solo lo que cambió respecto de la propuesta anterior.
     assert [c.path for c in setup.writer.pushed[2]] == ["app.py"]
     item = setup.state.item(Key.of(REPO, 7))
@@ -773,7 +780,7 @@ def test_a_failing_ci_is_corrected_by_the_coder_with_its_log(setup: Setup, tmp_p
         False,
     )
     retries = [e.data for e in setup.sink.events if e.event == "pr_retry"]
-    assert retries == [{"retry": 1, "checks": "lint"}]
+    assert retries == [{"retry": 1, "previous": "ci", "checks": "lint"}]
 
 
 @pytest.mark.scenario("COD-003-S2")
@@ -876,7 +883,8 @@ def test_a_second_correction_continues_from_the_first(setup: Setup, tmp_path: Pa
     first_tree = first.proposal.outcome.attempts[-1].tree
     assert [retry.tree for retry in fixes.asked] == [tree, first_tree]
     # Solo se leen los logs de los checks que fallaron.
-    assert all(retry.ci_log == "Check `lint`:\nlog de lint" for retry in fixes.asked)
+    assert all(retry.evidence == "Check `lint`:\nlog de lint" for retry in fixes.asked)
+    assert all(retry.base == base for retry in fixes.asked)
     assert setup.writer.calls[-1] == "in-progress->needs-human-approval"
 
 
@@ -990,11 +998,12 @@ def test_a_correction_starts_the_coder_from_the_proposal_in_the_pr(
         "/repos/org/tienda/issues/7",
         httpx.Response(200, json={"title": "t", "body": "b", "state": "open", "comments": 0}),
     )
-    seen: list[tuple[str, str | None]] = []
+    seen: list[tuple[str, str, str | None]] = []
 
     def propose(*args: object, **options: object) -> Outcome:
-        task = cast(Task, args[3])
-        seen.append((task.ci_log, cast(str | None, args[6] if len(args) > 6 else None)))
+        project, task = cast(Project, args[2]), cast(Task, args[3])
+        start = cast(str | None, args[6] if len(args) > 6 else None)
+        seen.append((project.commit, task.evidence, start))
         return Outcome(Status.NO_CHANGES, "nada", "", (), ())
 
     def nothing(*args: object) -> None:
@@ -1008,8 +1017,9 @@ def test_a_correction_starts_the_coder_from_the_proposal_in_the_pr(
     monkeypatch.setattr(cli, "propose", propose)
     solve = solver_for(home, api)
     solve(fake_job(entry), None)
-    found = solve(fake_job(entry), Retry("arbol1", "FAILED x"))
-    assert seen == [("", None), ("FAILED x", "arbol1")]
+    found = solve(fake_job(entry), Retry("base0", "arbol1", Previous.CI, "FAILED x"))
+    # La corrección sigue sobre la versión de la base de la propuesta, aunque haya otra.
+    assert seen == [("base1", "", None), ("base0", "FAILED x", "arbol1")]
     assert found.base_branch == "main"
     # Cada corrección queda guardada como propuesta local, como las de `try`.
     assert len(list(home.proposals.rglob("propuesta.json"))) == 2

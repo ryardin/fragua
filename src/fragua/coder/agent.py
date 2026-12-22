@@ -9,7 +9,7 @@ from typing import Final
 from fragua.coder.tools import Toolbox, tail
 from fragua.coder.verify import Verification, Verify
 from fragua.config.models import CoderPolicy
-from fragua.errors import FraguaError
+from fragua.errors import Cancelled, FraguaError
 from fragua.llm.messages import Message, ToolResults, UserMessage
 from fragua.llm.router import ModelRouter
 from fragua.llm.untrusted import Untrusted
@@ -41,6 +41,7 @@ imprescindible, no cambies nada y explicá por qué."""
 
 
 _LISTED_FILES: Final = 300
+CANCELLED: Final = "lo detuviste con Ctrl+C"
 
 
 class StepLimit(FraguaError):
@@ -52,6 +53,19 @@ class Status(StrEnum):
     NO_CHANGES = "sin-cambios"
     EXHAUSTED = "intentos-agotados"
     INTERRUPTED = "interrumpido"
+
+
+class Previous(StrEnum):
+    """Qué pasó con el trabajo anterior del Coder en el mismo pedido."""
+
+    CI = "ci"
+    """La CI del repo falló con la propuesta: la evidencia es el log."""
+    PAUSED = "paused"
+    """Fragua se detuvo a mitad del trabajo: el cambio a medias está aplicado."""
+    CONFLICT = "conflict"
+    """La base cambió y la propuesta ya no aplica: la evidencia es el cambio anterior."""
+    STALE = "stale"
+    """La base cambió y con ella fallan los tests: la evidencia es la verificación."""
 
 
 class NewTests(StrEnum):
@@ -70,8 +84,10 @@ class Task:
     origin: str
     """De dónde salió el pedido, como `issue #12`."""
     test_command: str
-    ci_log: str = ""
-    """Si es un reintento: el log de la CI del repo que falló con la propuesta anterior."""
+    previous: Previous | None = None
+    """Si el Coder ya trabajó en el pedido: qué pasó con ese trabajo."""
+    evidence: str = ""
+    """Lo que acompaña a `previous`: un log, el cambio anterior o la verificación."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +110,8 @@ class Outcome:
     """Qué la interrumpió, si no terminó."""
     new_tests: NewTests | None = None
     """`None` si la propuesta no se aceptó."""
+    tree: str = ""
+    """Cómo quedó la copia al terminar, aunque no se haya aceptado."""
 
 
 def _overview(paths: Sequence[str]) -> tuple[str, Untrusted]:
@@ -123,12 +141,7 @@ def _request(task: Task, baseline: CommandResult, paths: Sequence[str]) -> UserM
         ),
         *_overview(paths),
     ]
-    if task.ci_log:
-        parts += [
-            "Ya hiciste un cambio para este pedido y está aplicado en la copia. Pasó los tests "
-            "acá, pero la CI del repo falló con él. Corregí la causa sin deshacer lo que sirve:",
-            Untrusted(task.ci_log, "log de la CI"),
-        ]
+    parts += _previous(task)
     if baseline.exit_code != 0:
         parts += [
             "Antes de tu cambio ya fallan. Puede ser por este problema o por otra causa, como que "
@@ -136,6 +149,39 @@ def _request(task: Task, baseline: CommandResult, paths: Sequence[str]) -> UserM
             Untrusted(tail(baseline.output), "tests antes del cambio"),
         ]
     return UserMessage(tuple(parts))
+
+
+def _previous(task: Task) -> list[str | Untrusted]:
+    match task.previous:
+        case None:
+            return []
+        case Previous.CI:
+            return [
+                "Ya hiciste un cambio para este pedido y está aplicado en la copia. Pasó los "
+                "tests acá, pero la CI del repo falló con él. Corregí la causa sin deshacer lo "
+                "que sirve:",
+                Untrusted(task.evidence, "log de la CI"),
+            ]
+        case Previous.PAUSED:
+            return [
+                "Ya empezaste a trabajar en este pedido y Fragua se detuvo antes de que "
+                "terminaras. Lo que habías cambiado está aplicado en la copia, sobre la versión "
+                "actual del repo: revisalo y seguí desde ahí."
+            ]
+        case Previous.CONFLICT:
+            return [
+                "Ya hiciste un cambio para este pedido, pero el repo cambió después y ya no aplica "
+                "sin conflictos. La copia tiene la versión actual, sin tu cambio. Este era; "
+                "rehacelo sobre la versión actual:",
+                Untrusted(task.evidence, "cambio anterior"),
+            ]
+        case Previous.STALE:
+            return [
+                "Ya hiciste un cambio para este pedido y está aplicado en la copia, sobre la "
+                "versión actual del repo. Con los cambios nuevos del repo, la verificación falla. "
+                "Corregí la causa sin deshacer lo que sirve:",
+                Untrusted(task.evidence, "verificación"),
+            ]
 
 
 @dataclass(frozen=True)
@@ -152,16 +198,22 @@ class Coder:
         error: FraguaError | None = None
         try:
             status, detail = self._work(run, task, toolbox, baseline, verify, attempts)
+        except KeyboardInterrupt:
+            # Ctrl+C mientras corría un comando: se conserva lo hecho, como en los otros casos.
+            status, detail, error = Status.INTERRUPTED, CANCELLED, Cancelled(CANCELLED)
         except FraguaError as exc:
             # Presupuesto, modelo, sandbox o freno: se conserva lo hecho hasta acá.
             status, detail, error = Status.INTERRUPTED, str(exc), exc
+            if isinstance(exc.__cause__, KeyboardInterrupt):
+                # Ctrl+C durante la llamada al modelo.
+                error = Cancelled(detail)
         run.emit("coder_finished", {"status": status.value, "attempts": len(attempts)})
         if status is Status.EXHAUSTED:
             run.emit("needs_human_decision", {"attempts": [a.summary[:500] for a in attempts]})
         draft = toolbox.bench.draft
         written, deleted = draft.changes(draft.base)
         files = tuple(sorted((*written, *deleted)))
-        return Outcome(status, detail, draft.diff(), files, tuple(attempts), error)
+        return Outcome(status, detail, draft.diff(), files, tuple(attempts), error, tree=draft.tree)
 
     def _work(
         self,
