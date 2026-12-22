@@ -18,6 +18,7 @@ from fragua.github import (
     GitHubError,
     HttpGitHub,
     RepoInfo,
+    RepoOwner,
     clone_url,
     git_credentials,
     parse_repo_name,
@@ -460,3 +461,38 @@ def test_connect_reports_missing_permissions_and_errors(
     assert code == 0, output
     assert "No se pudo revisar la App en Org/Tienda" in output
     assert api.calls()[-1] == "DELETE /installation/token"
+
+
+def owned_by(login: str, kind: str) -> RepoInfo:
+    return make_info().model_copy(update={"owner": RepoOwner(login=login, type=kind)})
+
+
+def test_who_can_mark_issues(ready: Home, source: RepoSource) -> None:
+    personal = owned_by("Ana", "User")
+    assert register(ready, personal, "python", "pytest").allowed_users == ("Ana",)
+    assert register(ready, personal, "python", "pytest", ("beto", "ANA")).allowed_users == (
+        "Ana",
+        "beto",
+    )
+    assert register(ready, personal, "python", "pytest").allowed_users == ("Ana", "beto")
+
+    # Conectado antes de que existiera la lista: al reconectarlo queda su dueña.
+    register(ready, make_info().model_copy(update={"full_name": "ana/viejo"}), "python", "pytest")
+    old = owned_by("ana", "User").model_copy(update={"full_name": "ana/viejo"})
+    assert register(ready, old, "python", "pytest").allowed_users == ("ana",)
+
+    organization = owned_by("org", "Organization").model_copy(update={"full_name": "org/otro"})
+    assert register(ready, organization, "python", "pytest").allowed_users == ()
+    assert register(ready, organization, "python", "pytest", ("ana",)).allowed_users == ("ana",)
+
+
+def test_connect_tells_who_can_mark_issues(run: Run) -> None:
+    code, output = run("--yes")
+    assert code == 0, output
+    assert "Nadie puede marcar issues para Fragua todavía" in output
+    code, output = run("--yes", "--allow", "@ana", "--allow", "beto")
+    assert code == 0, output
+    assert "Pueden marcar issues para Fragua: ana, beto" in output
+    code, output = run("--yes", "--allow", "no válido")
+    assert code != 0
+    assert "no es un usuario de GitHub" in output

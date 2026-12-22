@@ -4,6 +4,9 @@
 
 - **`fragua app create`:** crea tu propia GitHub App desde el navegador, con permisos mínimos y sin permiso para cambiar la CI. Es la identidad con la que Fragua va a escribir en GitHub. `fragua app show` comprueba su clave.
 - `fragua connect` dice si la App está instalada en el repo y qué protecciones le faltan a su rama principal.
+- **`fragua run`:** mientras está abierto, toma de a uno los issues marcados con `ready-for-dev` por las personas de `allowed_users`, los pasa a `in-progress` y, por ahora, los deja en `needs-human-decision` con un comentario. Respeta el kill switch y el presupuesto, y consultar sin cambios no gasta cuota de GitHub.
+- **`fragua mode set owner/repo normal`:** deja que Fragua escriba en GitHub en ese repo, si la App está instalada.
+- `fragua connect --allow usuario` suma quién puede marcar issues. En un repo personal, de entrada es su dueño.
 - **`fragua discard`:** marca una propuesta como descartada, sin borrar nada, y `fragua proposals` la muestra así. Se deshace con `--undo`.
 - La ayuda de los comandos y los errores al escribirlos mal salen en castellano.
 - `fragua budget status` y los avisos de presupuesto nombran los niveles y su estado en castellano.

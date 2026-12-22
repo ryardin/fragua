@@ -21,11 +21,23 @@ class GitHubError(FraguaError):
     pass
 
 
+class RepoOwner(BaseModel):
+    login: str
+    type: str
+    """`User` o `Organization`."""
+
+
 class RepoInfo(BaseModel):
     full_name: RepoName
     default_branch: str
     private: bool
     archived: bool
+    owner: RepoOwner | None = None
+
+    @property
+    def personal_owner(self) -> str | None:
+        """La cuenta dueña del repo, si es de una persona y no de una organización."""
+        return self.owner.login if self.owner and self.owner.type == "User" else None
 
 
 @dataclass(frozen=True)

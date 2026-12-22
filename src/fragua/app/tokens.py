@@ -5,8 +5,8 @@ salga bien o mal. Nunca entra al sandbox: lo usa Fragua desde afuera.
 """
 
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from typing import Final
@@ -204,3 +204,42 @@ def _parse[T: BaseModel](model: type[T], response: httpx.Response) -> T:
         return model.model_validate_json(response.content)
     except ValidationError as exc:
         raise GitHubError("GitHub devolvió una respuesta inesperada") from exc
+
+
+_REFRESH_BEFORE: Final = timedelta(minutes=5)
+
+
+@dataclass
+class TokenCache:
+    """Tokens de instalación para consultar, uno por repo, reusados mientras les quede vida.
+
+    Al cerrar se revocan todos. Las escrituras de una corrida usan `run_token`, aparte.
+    """
+
+    app: GitHubApp
+    _tokens: dict[str, InstallationToken] = field(default_factory=dict[str, InstallationToken])
+
+    def __call__(self, repo: str) -> str:
+        key = repo.lower()
+        current = self._tokens.get(key)
+        if current is None or current.expires_at - _REFRESH_BEFORE <= self.app.now():
+            installation = self.app.installation(repo)
+            if installation is None:
+                raise GitHubError(
+                    f"la App {self.app.credentials.slug} no está instalada en {repo}. "
+                    f"Instalala desde {self.app.credentials.install_url}"
+                )
+            if current is not None:
+                self._revoke(current)
+            current = self.app.issue_token(installation, repo)
+            self._tokens[key] = current
+        return current.token.get_secret_value()
+
+    def close(self) -> None:
+        for token in self._tokens.values():
+            self._revoke(token)
+        self._tokens.clear()
+
+    def _revoke(self, token: InstallationToken) -> None:
+        with suppress(GitHubError):  # Si falla, vence sola en menos de una hora.
+            self.app.revoke(token)
