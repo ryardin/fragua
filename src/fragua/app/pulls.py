@@ -42,6 +42,15 @@ class PullRequest:
     """Ya estaba abierto para la rama: se actualizó en vez de abrir otro."""
 
 
+@dataclass(frozen=True)
+class LineComment:
+    """Comentario de una review sobre una línea del archivo nuevo."""
+
+    path: str
+    line: int
+    body: str
+
+
 class PullState(StrEnum):
     OPEN = "abierto"
     CLOSED = "cerrado"
@@ -189,6 +198,28 @@ class PullClient:
         response = self._request("POST", f"/repos/{repo}/check-runs", repo, body)
         expect(response, HTTPStatus.CREATED, f"publicar el check {name}")
 
+    def review(
+        self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
+    ) -> None:
+        """Publica una review de tipo comentario: nunca aprueba ni pide cambios."""
+        fields: dict[str, object] = {
+            "commit_id": sha,
+            "event": "COMMENT",
+            "body": body[:_MAX_SUMMARY],
+        }
+        inline = [
+            {"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body[:_MAX_SUMMARY]}
+            for c in comments
+        ]
+        path = f"/repos/{repo}/pulls/{number}/reviews"
+        response = self._request("POST", path, repo, {**fields, "comments": inline})
+        if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY and inline:
+            # GitHub rechaza toda la review si una línea no está en el diff: van en el cuerpo.
+            listed = "\n\n".join(f"`{c.path}:{c.line}` {c.body}" for c in comments)
+            fields["body"] = f"{body}\n\n{listed}"[:_MAX_SUMMARY]
+            response = self._request("POST", path, repo, fields)
+        expect(response, HTTPStatus.OK, f"publicar la revisión del PR #{number}")
+
     def agent_branches(self, repo: str) -> list[str]:
         """Las ramas `agent/...` del repo (hasta 100)."""
         found = self._request(
@@ -299,6 +330,11 @@ class RepoWriter:
         self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
     ) -> None:
         self.pulls.check_run(repo, sha, name, conclusion, title, summary)
+
+    def review(
+        self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
+    ) -> None:
+        self.pulls.review(repo, number, sha, body, comments)
 
     def agent_branches(self, repo: str) -> list[str]:
         return self.pulls.agent_branches(repo)

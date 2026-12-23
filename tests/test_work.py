@@ -30,6 +30,7 @@ from fragua.gitio import git
 from fragua.home import Home
 from fragua.modes.kill_switch import KillSwitch
 from fragua.proposals import Proposal
+from fragua.review import Review
 from fragua.run import FAILED, LEASE_TTL, Job, renewing
 from fragua.state.store import Checkpoint, Key, LeaseLost, WorkState
 from fragua.work import (
@@ -1058,9 +1059,19 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
         return lambda job, retry: found
 
     monkeypatch.setattr(cli, "_solver", solver)
+
+    def inspector(*args: object) -> Callable[..., Review]:
+        return lambda *args: Review("Sin problemas")
+
+    monkeypatch.setattr(cli, "_inspector", inspector)
+    api.on("POST", f"{PULLS}/12/reviews", httpx.Response(200, json={}))
     result = CliRunner().invoke(cli.app, ["run", "--once"])
     assert result.exit_code == 0, f"{result.output}{result.exception}"
+    assert "Modelo: anthropic/modelo. Reviewer: anthropic/modelo" in result.output
     assert "Abrí el PR https://github.com/org/tienda/pull/12" in result.output
+    review = json.loads(next(r for r in api.seen if r.url.path == f"{PULLS}/12/reviews").content)
+    assert (review["event"], review["commit_id"]) == ("COMMENT", "commit1")
+    assert "Sin problemas" in review["body"]
     calls = api.calls()
     assert calls.count(f"POST {GIT}/commits") == 1
     assert calls.count(f"POST {PULLS}") == 1

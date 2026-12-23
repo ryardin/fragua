@@ -19,7 +19,7 @@ from fragua.coder.propose import (  # pyright: ignore[reportPrivateUsage]
 from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
-from fragua.config.models import CoderPolicy, ToolName
+from fragua.config.models import READ_ONLY, CoderPolicy, ToolName
 from fragua.coverage import Unmeasured
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import git
@@ -277,7 +277,7 @@ def test_undeclared_tool_is_rejected_and_recorded(
 def test_each_role_has_its_tools_in_the_configuration() -> None:
     config = load_tree(DirectoryTree(TEMPLATES / "fragua-config"))
     assert config.routing.roles["coder"].tools == ALL
-    assert config.routing.roles["reviewer"].tools == ()
+    assert config.routing.roles["reviewer"].tools == READ_ONLY
 
 
 def test_invalid_arguments_are_explained(draft: Draft, run: RunContext) -> None:

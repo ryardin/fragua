@@ -109,6 +109,7 @@ from fragua.proposals import (
     saved_proposal,
     saved_proposals,
 )
+from fragua.review import Change, Review, Reviewer, read_only
 from fragua.run import GitHubWriter, Job, Runner, Taker
 from fragua.sandbox import (
     Limits,
@@ -435,8 +436,10 @@ def run_forever(
     sink = JsonlTraceSink(state_dir / "traces", instance_id)
     pinned = load_pinned(config_repo)
     # Sin el modelo no podría trabajar ningún issue: mejor no tomarlos.
-    model = check_role(pinned.config.routing, build_providers(pinned.config.routing), "coder")
-    typer.echo(f"Modelo: {model}")
+    providers = build_providers(pinned.config.routing)
+    model = check_role(pinned.config.routing, providers, "coder")
+    second = check_role(pinned.config.routing, providers, "reviewer")
+    typer.echo(f"Modelo: {model}. Reviewer: {second}")
 
     def new_run(repo: RepoEntry, number: int) -> RunContext:
         return RunContext(
@@ -491,7 +494,8 @@ def run_forever(
                     _verifier(config_repo, sink, instance_id, timeout),
                     timedelta(days=pinned.config.policies.checkpoints.max_age_days),
                     pinned.config.policies.checkpoints.max_base_commits,
-                    _reviewer(config_repo),
+                    _controls(config_repo),
+                    _inspector(client, tokens, config_repo, switch, state_dir, instance_id),
                 ),
                 new_run,
                 utc_now,
@@ -652,7 +656,50 @@ def _verifier(
     return verify
 
 
-def _reviewer(
+def _inspector(
+    client: httpx.Client,
+    tokens: TokenCache,
+    config_repo: Path,
+    switch: KillSwitch,
+    state_dir: Path,
+    instance_id: str,
+) -> Callable[[Job, Path, str, str, str], Review]:
+    """Cómo revisa el Reviewer un PR de `run`: sin nada del Coder, leyendo la versión base."""
+
+    def inspect(job: Job, source: Path, base: str, diff: str, checks: str) -> Review:
+        pinned = load_pinned(config_repo)
+        config = pinned.config
+        entry = config.repo(job.repo.name)
+        ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
+        _remaining(pinned, ledger, entry, job.issue.number, instance_id)
+        route, _ = route_for(config.routing, "reviewer")
+        found = HttpGitHub(client, tokens(entry.name)).issue(entry.name, job.issue.number)
+        progress = _Progress(JsonlTraceSink(state_dir / "traces", instance_id))
+        run = RunContext(
+            sink=progress,
+            clock=utc_now,
+            instance_id=instance_id,
+            config_sha=pinned.sha,
+            run_id=f"review-{uuid.uuid4().hex[:12]}",
+            role="reviewer",
+            repo=entry.name,
+            issue=found.number,
+        )
+        guard = BudgetGuard(
+            config, ledger, WarningLog(state_dir / "budget-warnings"), progress, _KeepLocal()
+        )
+        reviewer = Reviewer(
+            ModelRouter(config.routing, build_providers(config.routing), guard),
+            config.policies.reviewer,
+            switch.ensure_inactive,
+        )
+        change = Change(found.title, found.body, f"issue #{found.number}", diff, checks)
+        return reviewer.review(run, change, read_only(source, base, route.tools))
+
+    return inspect
+
+
+def _controls(
     config_repo: Path,
 ) -> Callable[[Job, Path, str, str, Verification], tuple[Finding, ...]]:
     """Los controles de Fragua, con el mínimo de cobertura configurado para el repo del issue."""

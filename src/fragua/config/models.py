@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -117,7 +117,7 @@ class CoderPolicy(StrictModel):
     max_steps: Annotated[int, Field(ge=1)] = 60
     """Llamadas al modelo por pedido."""
     max_pr_retries: Annotated[int, Field(ge=0)] = 2
-    """Correcciones de un PR abierto, cuando falla la CI del repo."""
+    """Correcciones de un PR abierto: cuando falla la CI o un control, o el Reviewer bloquea."""
 
 
 class CheckpointPolicy(StrictModel):
@@ -129,6 +129,11 @@ class CheckpointPolicy(StrictModel):
     """Commits nuevos de la base sobre los archivos del cambio, desde que se guardó."""
     purge_days: Annotated[int, Field(ge=1)] = 30
     archived_purge_days: Annotated[int, Field(ge=1)] = 90
+
+
+class ReviewerPolicy(StrictModel):
+    max_steps: Annotated[int, Field(ge=1)] = 30
+    """Llamadas al modelo por revisión."""
 
 
 class ControlsPolicy(StrictModel):
@@ -145,6 +150,7 @@ class GlobalPoliciesFile(StrictModel):
     coder: CoderPolicy = CoderPolicy()
     checkpoints: CheckpointPolicy = CheckpointPolicy()
     controls: ControlsPolicy = ControlsPolicy()
+    reviewer: ReviewerPolicy = ReviewerPolicy()
 
 
 class Endpoint(StrictModel):
@@ -192,6 +198,9 @@ class ToolName(StrEnum):
     EXECUTE = "ejecutar"
 
 
+READ_ONLY: Final = (ToolName.READ, ToolName.LIST, ToolName.SEARCH)
+
+
 class RoleRoute(StrictModel):
     model: str
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
@@ -199,6 +208,8 @@ class RoleRoute(StrictModel):
     max_output_tokens: Annotated[int, Field(ge=1)] = 16000
     tools: tuple[ToolName, ...] = ()
     """Lo único que puede usar el agente. No cambia durante una corrida."""
+    adversarial: bool = False
+    """Solo para el Reviewer: revisa con el mismo modelo que el Coder, a propósito."""
 
 
 class RoutingRulesFile(StrictModel):
@@ -215,6 +226,15 @@ class RoutingRulesFile(StrictModel):
                 raise ValueError(f"el rol `{role}` usa un modelo sin declarar: {route.model}")
         if "anthropic" in self.providers:
             raise ValueError("`anthropic` ya viene incluido y no se puede redefinir")
+        coder, reviewer = self.roles.get("coder"), self.roles.get("reviewer")
+        if reviewer is not None:
+            if writes := [tool.value for tool in reviewer.tools if tool not in READ_ONLY]:
+                raise ValueError(f"el Reviewer solo puede leer: sacá {', '.join(writes)}")
+            if coder is not None and reviewer.model == coder.model and not reviewer.adversarial:
+                raise ValueError(
+                    f"el Reviewer usa el mismo modelo que el Coder ({coder.model}): elegí otro o, "
+                    "si es a propósito, declará `adversarial: true` en el rol `reviewer`"
+                )
         return self
 
 

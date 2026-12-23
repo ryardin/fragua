@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient, Marking
-from fragua.app.pulls import FileChange, PullRequest, PullState
+from fragua.app.pulls import FileChange, LineComment, PullRequest, PullState
 from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_pinned, load_tree
@@ -367,6 +367,9 @@ class FakeWriter:
     fail_on: str = ""
     open: bool = True
     checks: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+    reviews: list[tuple[str, str, tuple[LineComment, ...]]] = field(
+        default_factory=list[tuple[str, str, tuple[LineComment, ...]]]
+    )
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
@@ -411,6 +414,12 @@ class FakeWriter:
         self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
     ) -> None:
         self.checks.append((sha, name, conclusion))
+
+    def review(
+        self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
+    ) -> None:
+        self.calls.append(f"revisión del PR #{number} en {sha}")
+        self.reviews.append((sha, body, tuple(comments)))
 
 
 @dataclass

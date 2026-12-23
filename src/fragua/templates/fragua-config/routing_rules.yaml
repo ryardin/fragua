@@ -25,7 +25,8 @@ models:
     cache_read_usd_per_mtok: 0.10
     cache_write_usd_per_mtok: 2.50
 
-# El Reviewer no comparte modelo con el Coder.
+# El Reviewer no comparte modelo con el Coder: para usar el mismo a propósito, agregale
+# `adversarial: true`. Solo puede leer (leer, listar, buscar), sobre la versión base del repo.
 # `effort` (low, medium, high, xhigh, max) regula cuánto razona el modelo, y cuánto gasta. No
 # todos los modelos lo aceptan: sin él, se usa el valor del proveedor.
 # `tools` son las herramientas que puede usar; nada de lo que lea un agente puede ampliarlas.
@@ -36,4 +37,8 @@ roles:
     effort: high
     max_output_tokens: 16000
     tools: [leer, listar, buscar, editar, crear, borrar, ejecutar]
-  reviewer: { model: claude-sonnet-5-5, effort: high, max_output_tokens: 16000 }
+  reviewer:
+    model: claude-sonnet-5-5
+    effort: high
+    max_output_tokens: 16000
+    tools: [leer, listar, buscar]

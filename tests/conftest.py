@@ -1,11 +1,14 @@
 import os
 import shutil
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Final
 
 import pytest
 
 from fragua import osv, stacks
+from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.errors import FraguaError
 from fragua.gitio import git
@@ -65,6 +68,23 @@ def no_osv(monkeypatch: pytest.MonkeyPatch) -> None:
         raise FraguaError("sin red en los tests")
 
     monkeypatch.setattr(osv, "lookup", offline)
+
+
+INSPECTOR: Final = cli._inspector  # pyright: ignore[reportPrivateUsage]
+"""El Reviewer de `run`, para el test que lo prueba con un modelo de mentira."""
+
+
+@pytest.fixture(autouse=True)
+def no_reviewer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ningún test llama al modelo del Reviewer: el que lo necesite, lo reemplaza."""
+
+    def inspector(*args: object) -> Callable[..., object]:
+        def inspect(*args: object) -> object:
+            raise FraguaError("sin Reviewer en los tests")
+
+        return inspect
+
+    monkeypatch.setattr(cli, "_inspector", inspector)
 
 
 @pytest.fixture(scope="session")

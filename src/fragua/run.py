@@ -21,7 +21,7 @@ from typing import Final, Protocol
 from pydantic import JsonValue
 
 from fragua.app.issues import Marking
-from fragua.app.pulls import FileChange, PullRequest, PullState
+from fragua.app.pulls import FileChange, LineComment, PullRequest, PullState
 from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
 from fragua.modes.guard import Effect, EffectKind, Executed, Proposed, WriteGuard
@@ -77,6 +77,10 @@ class GitHubWriter(Protocol):
 
     def check_run(
         self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
+    ) -> None: ...
+
+    def review(
+        self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
     ) -> None: ...
 
 
@@ -155,6 +159,15 @@ class GuardedIssue:
             f"#{self.number}: check `{name}` en {sha[:12]}",
             lambda: self.writer.check_run(self.repo, sha, name, conclusion, title, summary),
             summary,
+        )
+
+    def review(self, number: int, sha: str, body: str, comments: Sequence[LineComment]) -> None:
+        artifact = "\n\n".join([body, *(f"{c.path}:{c.line}\n{c.body}" for c in comments)])
+        self._write(
+            EffectKind.COMMENT,
+            f"#{self.number}: revisión del PR #{number}",
+            lambda: self.writer.review(self.repo, number, sha, body, comments),
+            artifact,
         )
 
     def is_open(self) -> bool:
