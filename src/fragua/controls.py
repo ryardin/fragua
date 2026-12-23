@@ -76,8 +76,8 @@ def test_diff(source: Path, base: str, tree: str) -> Finding:
     return Finding(
         TEST_DIFF,
         Verdict.RISK,
-        f"Cambia o borra {len(touched)} comprobaciones de tests que ya existían "
-        "(test-assertions-changed): revisá que no se hayan relajado",
+        f"Cambia o borra {_count(len(touched), 'comprobación', 'comprobaciones')} de tests que "
+        "ya existían (test-assertions-changed): revisá que no se hayan relajado",
         _listed(touched),
     )
 
@@ -123,7 +123,7 @@ def dependencies(source: Path, base: str, tree: str) -> Finding:
         return Finding(
             DEPENDENCIES,
             Verdict.FAILED,
-            f"Las dependencias no quedan fijadas: {len(problems)} problemas",
+            f"Las dependencias no quedan fijadas: {_count(len(problems), 'problema', 'problemas')}",
             _listed(problems),
         )
     return Finding(DEPENDENCIES, Verdict.PASSED, f"Dependencias fijadas: {names}")
@@ -136,6 +136,10 @@ def review(source: Path, base: str, tree: str) -> tuple[Finding, ...]:
 
 def failed(findings: Iterable[Finding]) -> tuple[Finding, ...]:
     return tuple(item for item in findings if item.verdict is Verdict.FAILED)
+
+
+def _count(number: int, one: str, many: str) -> str:
+    return f"{number} {one if number == 1 else many}"
 
 
 def _listed(items: list[str]) -> tuple[str, ...]:

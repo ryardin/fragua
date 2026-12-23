@@ -109,7 +109,10 @@ def test_a_relaxed_assertion_in_an_existing_test_is_a_risk(tmp_path: Path) -> No
     repo, base, tree = trees(tmp_path, {"tests/test_a.py": test}, {"tests/test_a.py": relaxed})
     found = controls.test_diff(repo, base, tree)
     assert found.verdict is Verdict.RISK
-    assert "test-assertions-changed" in found.title
+    assert found.title == (
+        "Cambia o borra 1 comprobación de tests que ya existían "
+        "(test-assertions-changed): revisá que no se hayan relajado"
+    )
     assert found.details == ("`tests/test_a.py`: `assert total == 10`",)
 
 
@@ -277,7 +280,20 @@ def test_a_new_dependency_with_a_range_fails(tmp_path: Path) -> None:
     )
     found = controls.dependencies(repo, base, tree)
     assert found.verdict is Verdict.FAILED
+    assert found.title == "Las dependencias no quedan fijadas: 1 problema"
     assert found.details == ("`httpx` pide `>=0.27`: tiene que ser una versión exacta",)
+
+
+def test_every_problem_is_counted(tmp_path: Path) -> None:
+    repo, base, tree = trees(
+        tmp_path, {"requirements.txt": "\n"}, {"requirements.txt": "httpx>=0.27\nrich\n"}
+    )
+    found = controls.dependencies(repo, base, tree)
+    assert found.title == "Las dependencias no quedan fijadas: 2 problemas"
+    assert found.details == (
+        "`httpx` pide `>=0.27`: tiene que ser una versión exacta",
+        "`rich` pide `sin versión`: tiene que ser una versión exacta",
+    )
 
 
 def test_exact_new_dependencies_pass(tmp_path: Path) -> None:
