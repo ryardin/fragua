@@ -6,6 +6,8 @@ Cada uno mira la propuesta (un árbol de la copia del repo) contra su base y da 
   que una persona tiene que mirar (`test-assertions-changed`), no una falla.
 - `fragua/dependencies`: si las dependencias que agrega o cambia piden una versión exacta y, si
   el repo usa lockfile, si también lo actualiza. Si no, falla.
+- `fragua/coverage`: qué parte de las líneas de código cambiadas corren los tests. Falla bajo el
+  mínimo configurado. Si el repo no tiene tests o no se pudo medir, no aplica, y lo dice.
 
 Lo que depende del lenguaje (qué es una comprobación, cómo se declaran las dependencias) lo
 responde cada perfil de `fragua.stacks`. En `fragua run` cada control se publica en el PR como un
@@ -21,11 +23,15 @@ from typing import Final
 
 from fragua import stacks
 from fragua.connect import BareRepoFiles
+from fragua.coverage import Coverage, Measured, changed_lines
 from fragua.errors import FraguaError
 from fragua.gitio import git
 
 TEST_DIFF: Final = "fragua/test-diff"
 DEPENDENCIES: Final = "fragua/dependencies"
+COVERAGE: Final = "fragua/coverage"
+MIN_COVERAGE: Final = 80
+"""Por ciento de las líneas cambiadas que tienen que correr los tests, si no se configura otro."""
 _LISTED: Final = 20
 
 
@@ -129,9 +135,74 @@ def dependencies(source: Path, base: str, tree: str) -> Finding:
     return Finding(DEPENDENCIES, Verdict.PASSED, f"Dependencias fijadas: {names}")
 
 
-def review(source: Path, base: str, tree: str) -> tuple[Finding, ...]:
+def coverage(
+    source: Path, base: str, tree: str, measured: Coverage | None, minimum: int
+) -> Finding:
+    """Qué parte de las líneas de código cambiadas corren los tests, contra el mínimo."""
+    changed = changed_lines(source, base, tree)
+    if not changed:
+        return Finding(COVERAGE, Verdict.PASSED, "No cambia líneas de código")
+    if not stacks.has_tests(BareRepoFiles(source, tree).paths()):
+        return Finding(COVERAGE, Verdict.NOT_APPLICABLE, "El repo no tiene tests")
+    if not isinstance(measured, Measured):
+        reason = measured.reason if measured else "no se midió"
+        return Finding(COVERAGE, Verdict.NOT_APPLICABLE, f"No se pudo medir: {reason}")
+    total, covered, missing = 0, 0, list[str]()
+    for path, lines in sorted(changed.items()):
+        found = measured.files.get(path)
+        if found is None:
+            continue
+        code = lines & found.statements
+        uncovered = code & found.missing
+        total += len(code)
+        covered += len(code) - len(uncovered)
+        if uncovered:
+            missing.append(f"`{path}`: {_ranges(uncovered)}")
+    if not total:
+        return Finding(
+            COVERAGE, Verdict.PASSED, "Las líneas cambiadas no son código que se ejecute"
+        )
+    share = covered * 100 // total
+    counted = f"{covered} de {_count(total, 'línea cambiada', 'líneas cambiadas')} ({share} %)"
+    if covered * 100 >= minimum * total:
+        return Finding(COVERAGE, Verdict.PASSED, f"Los tests corren {counted}", _listed(missing))
+    return Finding(
+        COVERAGE,
+        Verdict.FAILED,
+        f"Los tests corren solo {counted}; el mínimo es {minimum} %. "
+        "Faltan tests para las líneas sin cubrir",
+        _listed(missing),
+    )
+
+
+def _ranges(lines: frozenset[int]) -> str:
+    """`línea 3` o `líneas 3, 5 a 7`."""
+    parts: list[str] = []
+    numbers = sorted(lines)
+    start = previous = numbers[0]
+    for number in [*numbers[1:], None]:
+        if number is not None and number == previous + 1:
+            previous = number
+            continue
+        parts.append(str(start) if start == previous else f"{start} a {previous}")
+        if number is not None:
+            start = previous = number
+    return f"{'línea' if len(numbers) == 1 else 'líneas'} {', '.join(parts)} sin cubrir"
+
+
+def review(
+    source: Path,
+    base: str,
+    tree: str,
+    measured: Coverage | None = None,
+    minimum: int = MIN_COVERAGE,
+) -> tuple[Finding, ...]:
     """Todos los controles sobre la propuesta `tree`, hecha sobre el árbol `base`."""
-    return (test_diff(source, base, tree), dependencies(source, base, tree))
+    return (
+        test_diff(source, base, tree),
+        dependencies(source, base, tree),
+        coverage(source, base, tree, measured, minimum),
+    )
 
 
 def failed(findings: Iterable[Finding]) -> tuple[Finding, ...]:

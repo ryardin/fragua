@@ -2,10 +2,13 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 
 FROM python:3.13@sha256:80f8a540be36b8fb1251fea043e42ce01539c45232e5d7b032d79f9b0dcb3efc
 COPY --from=uv /uv /usr/local/bin/uv
-COPY poetry.txt /opt/poetry.txt
+COPY poetry.txt coverage.txt /opt/
+COPY sitecustomize.py coverage_report.py /opt/fragua-coverage/
 RUN uv venv /opt/poetry \
     && uv pip install --no-cache --python /opt/poetry --require-hashes --only-binary :all: -r /opt/poetry.txt \
-    && ln -s /opt/poetry/bin/poetry /usr/local/bin/poetry
+    && ln -s /opt/poetry/bin/poetry /usr/local/bin/poetry \
+    && uv pip install --no-cache --python /usr/local/bin/python3 --target /opt/coverage \
+       --require-hashes --only-binary :all: -r /opt/coverage.txt
 ENV CI=true \
     PATH=/deps/venv/bin:$PATH \
     VIRTUAL_ENV=/deps/venv \

@@ -344,7 +344,11 @@ def test_a_broken_manifest_is_reported(tmp_path: Path) -> None:
 
 def test_review_runs_every_control(tmp_path: Path) -> None:
     repo, base, tree = trees(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"})
-    assert [item.name for item in controls.review(repo, base, tree)] == [TEST_DIFF, DEPENDENCIES]
+    assert [item.name for item in controls.review(repo, base, tree)] == [
+        TEST_DIFF,
+        DEPENDENCIES,
+        controls.COVERAGE,
+    ]
 
 
 def test_controls_are_described_for_people_and_the_coder() -> None:

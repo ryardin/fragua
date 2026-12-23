@@ -5,6 +5,7 @@
 - **Controles de Fragua:** cada propuesta pasa por controles fijos, sin la IA. En `fragua run` se publican como checks en cada commit del PR, y en `fragua try` van al informe.
   - `fragua/test-diff` avisa si el cambio modifica o borra comprobaciones de tests que ya existían.
   - `fragua/dependencies` exige versiones exactas en las dependencias que se agregan o cambian, y que se actualice el lockfile si el repo lo usa. Lee `requirements*.txt`, `pyproject.toml` (también Poetry y grupos de dependencias), `setup.cfg` y los `package.json` del repo.
+  - `fragua/coverage` mide qué parte de las líneas de código cambiadas corren los tests, en un contenedor aparte. Falla por debajo del 80 % (`controls.min_diff_coverage` en `global_policies.yaml`, o `min_diff_coverage` por repo en `repos.yaml`). Si el repo no tiene tests o no se pudo medir, queda en "no aplica" con el motivo. Por ahora, en Python.
   - Si un control falla, el Coder lo corrige antes de esperar la CI, dentro de `coder.max_pr_retries`. Si no puede, el issue queda en `needs-human-decision` con lo que marcó.
 
 ## 0.3.0

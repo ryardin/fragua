@@ -58,6 +58,7 @@ from fragua.config.loader import (
 from fragua.config.models import Mode, RepoEntry
 from fragua.connect import RepoSource, discard, prepare, register, update_source
 from fragua.controls import Finding, review
+from fragua.coverage import Coverage
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
@@ -490,6 +491,7 @@ def run_forever(
                     _verifier(config_repo, sink, instance_id, timeout),
                     timedelta(days=pinned.config.policies.checkpoints.max_age_days),
                     pinned.config.policies.checkpoints.max_base_commits,
+                    _reviewer(config_repo),
                 ),
                 new_run,
                 utc_now,
@@ -648,6 +650,20 @@ def _verifier(
         return check(run, project, command, tree, progress.notify)
 
     return verify
+
+
+def _reviewer(
+    config_repo: Path,
+) -> Callable[[Job, Path, str, str, Coverage | None], tuple[Finding, ...]]:
+    """Los controles de Fragua, con el mínimo de cobertura configurado para el repo del issue."""
+
+    def reviewed(
+        job: Job, source: Path, base: str, tree: str, measured: Coverage | None
+    ) -> tuple[Finding, ...]:
+        config = load_pinned(config_repo).config
+        return review(source, base, tree, measured, config.min_diff_coverage(job.repo.name))
+
+    return reviewed
 
 
 _WAIT_FOR_GITHUB: Final = 15 * 60
@@ -938,7 +954,13 @@ class _Workshop:
         spent = (e.cost_usd for e in self.ledger.entries() if e.run_id == run.run_id)
         findings: tuple[Finding, ...] = ()
         if outcome.status is Status.SOLVED:
-            findings = review(source, tree_of(source, commit), outcome.attempts[-1].tree)
+            findings = review(
+                source,
+                tree_of(source, commit),
+                outcome.attempts[-1].tree,
+                outcome.coverage,
+                config.min_diff_coverage(entry.name),
+            )
         proposal = Proposal(
             repo=entry.name,
             issue=found,

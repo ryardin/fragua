@@ -10,7 +10,7 @@ from pydantic import AfterValidator
 
 from fragua.errors import FraguaError
 from fragua.stacks import node, python
-from fragua.stacks.base import Detection, InstallPlan, Profile, RepoFiles
+from fragua.stacks.base import CoverageTool, Detection, InstallPlan, Profile, RepoFiles
 
 __all__ = [
     "PLACEHOLDER",
@@ -19,6 +19,7 @@ __all__ = [
     "SANDBOX_INTERPRETER",
     "TOOLS_INTERPRETER",
     "VERIFY",
+    "CoverageTool",
     "Detection",
     "InstallPlan",
     "Profile",
@@ -29,6 +30,7 @@ __all__ = [
     "failures",
     "has_tests",
     "is_assertion",
+    "is_code",
     "is_test",
     "missing_tool",
     "profile",
@@ -102,6 +104,11 @@ def has_tests(paths: Iterable[str]) -> bool:
     return any(
         each.tests.search(path) and each.code.search(path) for path in paths for each in _ALL
     )
+
+
+def is_code(path: str) -> bool:
+    """Si es un archivo de código de algún lenguaje con perfil."""
+    return any(each.code.search(path) for each in _ALL)
 
 
 def is_assertion(path: str, line: str) -> bool:

@@ -30,6 +30,18 @@ class InstallPlan:
 
 
 @dataclass(frozen=True)
+class CoverageTool:
+    """Cómo se mide qué líneas corren los tests, dentro del sandbox."""
+
+    prepare: str
+    """Se corre antes de los tests: deja lista la medición."""
+    environment: Mapping[str, str]
+    """Para correr los tests midiendo, sin cambiar el comando."""
+    report: Callable[[tuple[str, ...]], str]
+    """Recibe las rutas e imprime, en la última línea, el JSON que lee `fragua.coverage`."""
+
+
+@dataclass(frozen=True)
 class Profile:
     """Todo lo que depende del lenguaje de un repo. El resto de Fragua solo usa esto."""
 
@@ -67,3 +79,5 @@ class Profile:
     """Si la versión pedida es una sola, exacta."""
     lockfiles: tuple[str, ...] = ()
     """Archivos que fijan cada dependencia con su versión exacta y su hash."""
+    coverage: CoverageTool | None = None
+    """None si todavía no se mide la cobertura en este lenguaje."""

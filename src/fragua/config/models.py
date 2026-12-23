@@ -36,6 +36,8 @@ class RepoEntry(StrictModel):
     daily_budget_usd: Usd | None = None
     allowed_users: tuple[GitHubLogin, ...] = ()
     """Quiénes pueden marcar issues para que Fragua los trabaje. Sin nadie, no toma ninguno."""
+    min_diff_coverage: Annotated[int, Field(ge=0, le=100)] | None = None
+    """Por ciento de las líneas cambiadas que tienen que correr los tests. Sin él, el global."""
 
     def allows(self, login: str) -> bool:
         # GitHub no distingue mayúsculas en los nombres de usuario.
@@ -129,12 +131,20 @@ class CheckpointPolicy(StrictModel):
     archived_purge_days: Annotated[int, Field(ge=1)] = 90
 
 
+class ControlsPolicy(StrictModel):
+    """Los controles de Fragua sobre cada propuesta."""
+
+    min_diff_coverage: Annotated[int, Field(ge=0, le=100)] = 80
+    """Por ciento de las líneas de código cambiadas que tienen que correr los tests."""
+
+
 class GlobalPoliciesFile(StrictModel):
     schema_version: int
     budget: BudgetPolicy
     evals: EvalPolicy
     coder: CoderPolicy = CoderPolicy()
     checkpoints: CheckpointPolicy = CheckpointPolicy()
+    controls: ControlsPolicy = ControlsPolicy()
 
 
 class Endpoint(StrictModel):

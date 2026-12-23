@@ -9,6 +9,7 @@ from typing import Final
 from fragua.coder.tools import Toolbox, tail
 from fragua.coder.verify import Verification, Verify
 from fragua.config.models import CoderPolicy
+from fragua.coverage import Coverage
 from fragua.errors import Cancelled, FraguaError
 from fragua.llm.messages import Message, ToolResults, UserMessage
 from fragua.llm.router import ModelRouter
@@ -114,6 +115,8 @@ class Outcome:
     """`None` si la propuesta no se aceptó."""
     tree: str = ""
     """Cómo quedó la copia al terminar, aunque no se haya aceptado."""
+    coverage: Coverage | None = None
+    """Qué líneas cambiadas corren los tests. `None` si no se midió."""
 
 
 def _overview(paths: Sequence[str]) -> tuple[str, Untrusted]:

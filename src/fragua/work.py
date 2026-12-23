@@ -38,6 +38,7 @@ from fragua.coder.agent import Status as Result
 from fragua.coder.tools import tail
 from fragua.coder.verify import Verification
 from fragua.controls import CONCLUSIONS, Finding, describe, evidence, failed, review
+from fragua.coverage import Coverage
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import GitError, git, git_bytes
 from fragua.proposals import Proposal, printable, render
@@ -419,7 +420,9 @@ class Coding:
     """Un checkpoint más viejo se archiva."""
     max_base_commits: int = 20
     """También si la base tiene más commits nuevos que estos en los archivos de la propuesta."""
-    review: Callable[[Path, str, str], tuple[Finding, ...]] = review
+    review: Callable[[Job, Path, str, str, Coverage | None], tuple[Finding, ...]] = (
+        lambda job, source, base, tree, measured: review(source, base, tree, measured)
+    )
     """Los controles de Fragua sobre una propuesta (árbol) hecha sobre otro árbol."""
 
     def work(self, job: Job) -> None:
@@ -642,7 +645,7 @@ class Coding:
             verification = self.verify(job, head, rebased)
             if verification.accepted:
                 head_tree = tree_of(source, head)
-                state.findings = self.review(source, head_tree, rebased)
+                state.findings = self.review(job, source, head_tree, rebased, verification.coverage)
                 if head != state.base:
                     state.commit = job.issue.push(
                         state.branch,
