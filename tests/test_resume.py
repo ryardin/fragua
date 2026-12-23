@@ -687,9 +687,9 @@ def test_a_resumed_pr_is_reviewed_with_what_was_measured(
     seen: list[tuple[int, str, str, object]] = []
 
     def review(
-        job: Job, source: Path, base: str, tree: str, coverage: object
+        job: Job, source: Path, base: str, tree: str, verified: Verification
     ) -> tuple[Finding, ...]:
-        seen.append((job.issue.number, base, tree, coverage))
+        seen.append((job.issue.number, base, tree, verified.coverage))
         return (Finding(COVERAGE, Verdict.FAILED, "Faltan tests"),)
 
     worker = replace(bench.coding(setup.messages, max_retries=0), review=review)

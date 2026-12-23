@@ -66,6 +66,12 @@ def source(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def plain(tmp_path: Path) -> Path:
+    """La misma copia, sin código generado declarado: no hay nada que regenerar."""
+    return make_bare(tmp_path, {k: v for k, v in FILES.items() if k != ".fragua/codegen.yaml"})
+
+
+@pytest.fixture
 def draft(source: Path) -> Draft:
     return Draft(source, "HEAD")
 
@@ -831,11 +837,11 @@ class WritesATest:
 
 
 def test_ctrl_c_while_checking_the_new_tests_keeps_the_proposal(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+    run: RunContext, plain: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spaces = Workspaces(stop_on=2)
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
-    project = Project("python", source, "HEAD", "r")
+    project = Project("python", plain, "HEAD", "r")
     coder = cast(Coder, WritesATest())
     outcome = propose(run, coder, project, TASK, ALL, lambda _: None)
     assert outcome.status is Status.INTERRUPTED
@@ -862,11 +868,11 @@ PENDING = Unmeasured("Todavía no se mide la cobertura en python", supported=Fal
 
 
 def test_a_profile_that_cannot_measure_opens_no_sandbox(
-    run: RunContext, source: Path, sink: MemoryTraceSink, monkeypatch: pytest.MonkeyPatch
+    run: RunContext, plain: Path, sink: MemoryTraceSink, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spaces = Workspaces()
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
-    project = Project("python", source, "HEAD", "r")
+    project = Project("python", plain, "HEAD", "r")
     notes: list[str] = []
     outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, notes.append)
     assert outcome.coverage == PENDING
@@ -877,14 +883,14 @@ def test_a_profile_that_cannot_measure_opens_no_sandbox(
 
 def test_the_changed_lines_are_measured_in_another_clean_sandbox(
     run: RunContext,
-    source: Path,
+    plain: Path,
     sink: MemoryTraceSink,
     monkeypatch: pytest.MonkeyPatch,
     measurable: str,
 ) -> None:
     spaces = Workspaces()
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
-    project = Project(measurable, source, "HEAD", "r")
+    project = Project(measurable, plain, "HEAD", "r")
     notes: list[str] = []
     outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, notes.append)
     assert outcome.status is Status.SOLVED
@@ -898,11 +904,11 @@ def test_the_changed_lines_are_measured_in_another_clean_sandbox(
 
 
 def test_ctrl_c_while_measuring_keeps_the_proposal(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
+    run: RunContext, plain: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
 ) -> None:
     spaces = Workspaces(stop_on=3)
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
-    project = Project(measurable, source, "HEAD", "r")
+    project = Project(measurable, plain, "HEAD", "r")
     outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, lambda _: None)
     assert outcome.status is Status.INTERRUPTED
     assert isinstance(outcome.error, Cancelled)
@@ -910,16 +916,16 @@ def test_ctrl_c_while_measuring_keeps_the_proposal(
 
 
 def test_an_accepted_proposal_on_the_base_is_also_measured(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
+    run: RunContext, plain: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
 ) -> None:
-    draft = Draft(source, "HEAD")
+    draft = Draft(plain, "HEAD")
     draft.replace("app.py", "a - b", "a + b")
     draft.create("tests/test_nuevo.py", "def test_x():\n    assert True\n")
     spaces = Workspaces()
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
     notes: list[str] = []
     verification = check(
-        run, Project(measurable, source, "HEAD", "r"), "pytest", draft.tree, notes.append
+        run, Project(measurable, plain, "HEAD", "r"), "pytest", draft.tree, notes.append
     )
     assert verification.accepted
     assert verification.coverage == Unmeasured("no se pudo leer el resultado de la medición")
@@ -929,10 +935,10 @@ def test_an_accepted_proposal_on_the_base_is_also_measured(
 
 @pytest.mark.parametrize(("code", "accepted"), [(0, True), (1, False)])
 def test_a_proposal_is_checked_on_the_base_without_the_model(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, code: int, accepted: bool
+    run: RunContext, plain: Path, monkeypatch: pytest.MonkeyPatch, code: int, accepted: bool
 ) -> None:
-    tree = git(source, "rev-parse", "HEAD^{tree}").strip()
-    project = Project("python", source, "HEAD", "r")
+    tree = git(plain, "rev-parse", "HEAD^{tree}").strip()
+    project = Project("python", plain, "HEAD", "r")
     baseline = Workspaces()
     # La base pasa; la propuesta, según el caso.
     results = iter([ran(0), ran(code, *(("tests/test_a.py::test_x",) if code else ()))])

@@ -8,6 +8,8 @@ import pytest
 
 from fragua import controls
 from fragua.cli import main as cli
+from fragua.codegen import Regenerated
+from fragua.coder.verify import Verification
 from fragua.config.loader import load_pinned
 from fragua.config.models import ControlsPolicy, RepoEntry
 from fragua.controls import COVERAGE, Finding, Verdict
@@ -261,8 +263,8 @@ def test_review_includes_coverage_with_its_minimum(tmp_path: Path) -> None:
     repo, base, tree = trees(tmp_path, before, {"app.py": APP})
     measured = Measured({"app.py": lines({1, 2, 5, 6}, {6})})
     # 3 de 4 líneas: pasa con un mínimo de 70, no con el de 80 que se toma por defecto.
-    assert controls.review(repo, base, tree, measured, 70)[-1].verdict is Verdict.PASSED
-    assert controls.review(repo, base, tree, measured)[-1].verdict is Verdict.FAILED
+    assert controls.review(repo, base, tree, measured, 70)[2].verdict is Verdict.PASSED
+    assert controls.review(repo, base, tree, measured)[2].verdict is Verdict.FAILED
 
 
 # El mínimo, en la configuración
@@ -280,21 +282,22 @@ def test_run_reviews_with_the_minimum_of_the_issue_repo(
     home: Home, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     entry = connected_repo(home)
-    seen: list[tuple[object, int]] = []
+    seen: list[tuple[object, int, object]] = []
 
     def review(
-        source: Path, base: str, tree: str, measured: object, minimum: int
+        source: Path, base: str, tree: str, measured: object, minimum: int, generated: object
     ) -> tuple[Finding, ...]:
-        seen.append((measured, minimum))
+        seen.append((measured, minimum, generated))
         return ()
 
     monkeypatch.setattr(cli, "review", review)
     reviewer = cli._reviewer(home.config)  # pyright: ignore[reportPrivateUsage]
-    measured = Measured({})
-    assert reviewer(fake_job(entry), Path("copia"), "base", "arbol", measured) == ()
+    measured, generated = Measured({}), Regenerated()
+    verified = Verification("passed", "", measured, generated)
+    assert reviewer(fake_job(entry), Path("copia"), "base", "arbol", verified) == ()
     config = load_pinned(home.config).config
     assert config.min_diff_coverage(entry.name) == 80
-    assert seen == [(measured, 80)]
+    assert seen == [(measured, 80, generated)]
 
 
 def test_a_repo_can_ask_for_its_own_minimum(home: Home) -> None:

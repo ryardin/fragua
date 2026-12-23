@@ -6,8 +6,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from fragua import stacks
-from fragua.coder.agent import CANCELLED, Coder, NewTests, Outcome, Status, Task
-from fragua.coder.draft import Draft
+from fragua.codegen import Codegen, Failed, Regenerated, Stale, generate
+from fragua.coder.agent import CANCELLED, Attempt, Coder, NewTests, Outcome, Status, Task
+from fragua.coder.draft import Draft, DraftError
 from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
 from fragua.config.models import ToolName
@@ -62,6 +63,10 @@ def propose(
 
     if outcome.status is not Status.SOLVED:
         return outcome
+    try:
+        outcome = _regenerate(run, project, task.test_command, outcome, baseline, workspace, notify)
+    except KeyboardInterrupt:
+        return replace(outcome, status=Status.INTERRUPTED, error=Cancelled(CANCELLED))
     written, _ = draft.changes(draft.base)
     changed = tuple(path for path in written if stacks.is_test(path))
     if not changed:
@@ -102,8 +107,97 @@ def check(
         verification = judge(baseline, clean.run(test_command, project.test_timeout))
     if not verification.accepted:
         return verification
+    generated = _compare(run, project, tree, workspace, notify)
     measured = _coverage(run, project, test_command, tree, workspace, notify)
-    return replace(verification, coverage=measured)
+    return replace(verification, coverage=measured, codegen=generated)
+
+
+def _regenerate(
+    run: RunContext,
+    project: Project,
+    test_command: str,
+    outcome: Outcome,
+    baseline: CommandResult,
+    workspace: Callable[[str, int], AbstractContextManager[Sandbox]],
+    notify: Callable[[str], None],
+) -> Outcome:
+    """Corre el generador del repo y suma a la propuesta el código generado que cambió."""
+    draft = Draft(project.source, project.commit, outcome.attempts[-1].tree)
+    spec = draft.codegen
+    if spec is None:
+        return outcome
+    notify("Regenerando el código generado…")
+    with workspace(draft.tree, 1) as clean:
+        produced = generate(clean, spec, project.test_timeout)
+    result: Codegen
+    if isinstance(produced, Failed):
+        result = produced
+    else:
+        try:
+            updated = draft.regenerate(produced)
+        except DraftError as exc:
+            updated, result = (), Failed(str(exc))
+        else:
+            result = Regenerated(updated)
+        if updated:
+            notify("Verificando la propuesta con el código regenerado…")
+            with workspace(draft.tree, 1) as clean:
+                verification = judge(baseline, clean.run(test_command, project.test_timeout))
+            if verification.accepted:
+                written, deleted = draft.changes(draft.base)
+                summary = f"Fragua regeneró el código generado con `{spec.command}`"
+                outcome = replace(
+                    outcome,
+                    diff=draft.diff(),
+                    files=tuple(sorted((*written, *deleted))),
+                    attempts=(*outcome.attempts, Attempt(summary, draft.tree, verification)),
+                    tree=draft.tree,
+                )
+            else:
+                result = Failed("con el código regenerado, los tests no pasan")
+    run.emit("codegen_checked", {"result": _result(result)})
+    return replace(outcome, codegen=result)
+
+
+def _compare(
+    run: RunContext,
+    project: Project,
+    tree: str,
+    workspace: Callable[[str, int], AbstractContextManager[Sandbox]],
+    notify: Callable[[str], None],
+) -> Codegen | None:
+    """Si el código generado de la propuesta coincide con lo que produce su fuente."""
+    draft = Draft(project.source, project.commit, tree)
+    spec = draft.codegen
+    if spec is None:
+        return None
+    notify("Comprobando el código generado…")
+    with workspace(tree, 1) as clean:
+        produced = generate(clean, spec, project.test_timeout)
+    result: Codegen
+    if isinstance(produced, Failed):
+        result = produced
+    else:
+        try:
+            different = draft.regenerate(produced)
+        except DraftError as exc:
+            result = Failed(str(exc))
+        else:
+            result = Stale(different) if different else Regenerated()
+    run.emit("codegen_checked", {"result": _result(result)})
+    return result
+
+
+def _result(result: Codegen) -> str:
+    match result:
+        case Regenerated(updated=()):
+            return "matches"
+        case Regenerated():
+            return "regenerated"
+        case Stale():
+            return "stale"
+        case Failed():
+            return "failed"
 
 
 def _coverage(

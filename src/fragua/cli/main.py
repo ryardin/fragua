@@ -58,7 +58,6 @@ from fragua.config.loader import (
 from fragua.config.models import Mode, RepoEntry
 from fragua.connect import RepoSource, discard, prepare, register, update_source
 from fragua.controls import Finding, review
-from fragua.coverage import Coverage
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
@@ -654,14 +653,14 @@ def _verifier(
 
 def _reviewer(
     config_repo: Path,
-) -> Callable[[Job, Path, str, str, Coverage | None], tuple[Finding, ...]]:
+) -> Callable[[Job, Path, str, str, Verification], tuple[Finding, ...]]:
     """Los controles de Fragua, con el mínimo de cobertura configurado para el repo del issue."""
 
     def reviewed(
-        job: Job, source: Path, base: str, tree: str, measured: Coverage | None
+        job: Job, source: Path, base: str, tree: str, verified: Verification
     ) -> tuple[Finding, ...]:
-        config = load_pinned(config_repo).config
-        return review(source, base, tree, measured, config.min_diff_coverage(job.repo.name))
+        minimum = load_pinned(config_repo).config.min_diff_coverage(job.repo.name)
+        return review(source, base, tree, verified.coverage, minimum, verified.codegen)
 
     return reviewed
 
@@ -960,6 +959,7 @@ class _Workshop:
                 outcome.attempts[-1].tree,
                 outcome.coverage,
                 config.min_diff_coverage(entry.name),
+                outcome.codegen,
             )
         proposal = Proposal(
             repo=entry.name,

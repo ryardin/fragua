@@ -1,14 +1,16 @@
 """Contenedor descartable donde corre el código de los repos, aislado de la máquina."""
 
 import hashlib
+import io
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -26,6 +28,7 @@ OWNER_LABEL: Final = "fragua.owner"
 _OWNER: ContextVar[str] = ContextVar("fragua_sandbox_owner", default="")
 INSTALL_URL: Final = "https://docs.docker.com/get-started/get-docker/"
 _USER: Final = "1000:1000"
+_EXPORT_LIST: Final = "/tmp/fragua-export.list"  # noqa: S108 - dentro del sandbox
 _CONTROL_TIMEOUT: Final = 60
 _BUILD_TIMEOUT: Final = 1800
 HARDENING: Final = (
@@ -266,6 +269,53 @@ class Sandbox:
                 result = self._exec("tar -xf - --no-same-owner", 600, stream, {})
         if result.exit_code != 0:
             raise SandboxError(f"no se pudo copiar el repo al sandbox: {result.output.strip()}")
+
+    def export(
+        self, paths: Sequence[str], max_bytes: int, timeout: float = 300
+    ) -> dict[str, tuple[bytes, bool]]:
+        """Lee archivos comunes de la copia: `ruta: (contenido, ejecutable)`.
+
+        No se escribe nada en la máquina: el contenido queda en memoria, con un tope.
+        """
+        if not paths:
+            return {}
+        with tempfile.TemporaryDirectory(prefix="fragua-") as folder:
+            listing = Path(folder) / "list"
+            listing.write_bytes(b"".join(path.encode() + b"\0" for path in paths))
+            with listing.open("rb") as stream:
+                saved = self._exec(f"cat > {_EXPORT_LIST}", 60, stream, {})
+        if saved.exit_code != 0:
+            raise SandboxError(f"no se pudo preparar la lectura: {saved.output.strip()}")
+        command = ("tar", "--null", "--no-recursion", "-T", _EXPORT_LIST, "-cf", "-")
+        process = subprocess.Popen(
+            ["docker", "exec", "--user", _USER, self.name, *command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert process.stdout is not None  # noqa: S101 - siempre existe con PIPE
+        data = bytearray()
+        try:
+            while chunk := process.stdout.read(65536):
+                data += chunk
+                if len(data) > max_bytes:
+                    raise SandboxError("los archivos ocupan demasiado")
+            exit_code = process.wait(timeout)
+        finally:
+            process.kill()
+            process.wait()
+            self._kill_processes()
+        if exit_code != 0:
+            raise SandboxError("no se pudieron leer los archivos de la copia")
+        wanted = set(paths)
+        found: dict[str, tuple[bytes, bool]] = {}
+        with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:") as archive:
+            for member in archive:
+                content = archive.extractfile(member) if member.isreg() else None
+                if content is None or member.name not in wanted:
+                    continue
+                found[member.name] = (content.read(), bool(member.mode & 0o111))
+        return found
 
     def close(self) -> None:
         """Destruye el contenedor con todo lo que tenga adentro. Se puede repetir."""

@@ -348,6 +348,7 @@ def test_review_runs_every_control(tmp_path: Path) -> None:
         TEST_DIFF,
         DEPENDENCIES,
         controls.COVERAGE,
+        controls.CODEGEN,
     ]
 
 
