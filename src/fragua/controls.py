@@ -17,13 +17,14 @@ check, y si alguno falla el Coder lo corrige como con la CI.
 """
 
 import difflib
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from fragua import stacks
+from fragua import osv, stacks
 from fragua.codegen import Codegen, Failed, Regenerated, Stale
 from fragua.coder.draft import Draft
 from fragua.connect import BareRepoFiles
@@ -35,6 +36,8 @@ TEST_DIFF: Final = "fragua/test-diff"
 DEPENDENCIES: Final = "fragua/dependencies"
 COVERAGE: Final = "fragua/coverage"
 CODEGEN: Final = "fragua/codegen"
+NEW_DEPENDENCIES: Final = "fragua/new-dependencies"
+_LISTED_IDS: Final = 5
 MIN_COVERAGE: Final = 80
 """Por ciento de las líneas cambiadas que tienen que correr los tests, si no se configura otro."""
 _LISTED: Final = 20
@@ -227,6 +230,82 @@ def codegen(source: Path, tree: str, result: Codegen | None) -> Finding:
             return Finding(CODEGEN, Verdict.FAILED, title, (reason,))
 
 
+type Lookup = Callable[[Sequence[osv.Package]], list[tuple[str, ...]]]
+"""Las vulnerabilidades conocidas de cada paquete (ver `fragua.osv`)."""
+
+_PENDING_CHECKS: Final = (
+    "Todavía no se revisan nombres parecidos a paquetes conocidos, antigüedad, mantenedores "
+    "ni licencia"
+)
+
+
+def _exact(wanted: str) -> str | None:
+    """`==2.31.0`, `===2.31.0` o `1.2.3` → la versión; un rango, una URL o varias, None."""
+    found = re.fullmatch(r"[=v\s]*(\d[\w.+!-]*)", wanted.strip())
+    return found[1] if found and " | " not in wanted else None
+
+
+def new_dependencies(source: Path, base: str, tree: str, lookup: Lookup | None) -> Finding:
+    """Cada dependencia nueva o actualizada, con sus vulnerabilidades conocidas (new-dependency)."""
+    try:
+        old, _ = _declared(source, base)
+        new, _ = _declared(source, tree)
+    except FraguaError:
+        return Finding(
+            NEW_DEPENDENCIES, Verdict.NOT_APPLICABLE, "No se pueden leer los manifiestos"
+        )
+    changed = sorted((key, wanted) for key, wanted in new.items() if old.get(key) != wanted)
+    if not changed:
+        return Finding(NEW_DEPENDENCIES, Verdict.PASSED, "No agrega ni actualiza dependencias")
+    queries: list[osv.Package] = []
+    queried: list[str] = []
+    lines: dict[str, str] = {}
+    for key, wanted in changed:
+        stack, name = key.split(":", 1)
+        version, ecosystem = _exact(wanted), stacks.PROFILES[stack].ecosystem
+        label = f"`{name}` {version or wanted}"
+        if version is None or ecosystem is None:
+            lines[key] = f"{label}: no se consulta en OSV (no es una versión exacta de un registro)"
+            continue
+        queries.append(osv.Package(ecosystem, name, version))
+        queried.append(key)
+        lines[key] = label
+    vulnerable = 0
+    problem = ""
+    if queries and lookup is None:
+        problem = "No se consultó OSV"
+    elif queries and lookup is not None:
+        try:
+            found = lookup(queries)
+        except FraguaError as exc:
+            problem = f"No se pudo consultar OSV: {exc}"
+        else:
+            for key, ids in zip(queried, found, strict=True):
+                lines[key] += _advisories(ids)
+                vulnerable += bool(ids)
+    details = [lines[key] for key, _ in changed]
+    details += [problem] if problem else []
+    details.append(_PENDING_CHECKS)
+    count = _count(len(changed), "dependencia", "dependencias")
+    if vulnerable:
+        title = (
+            f"Agrega o actualiza {count} (new-dependency): "
+            f"{_count(vulnerable, 'tiene', 'tienen')} vulnerabilidades conocidas. "
+            "Elegí una versión sin ellas"
+        )
+        return Finding(NEW_DEPENDENCIES, Verdict.FAILED, title, _listed(details))
+    title = f"Agrega o actualiza {count} (new-dependency): revisá que sean las correctas"
+    return Finding(NEW_DEPENDENCIES, Verdict.RISK, title, _listed(details))
+
+
+def _advisories(ids: tuple[str, ...]) -> str:
+    if not ids:
+        return ": sin vulnerabilidades conocidas en OSV"
+    shown = ", ".join(ids[:_LISTED_IDS]) + (" y más" if len(ids) > _LISTED_IDS else "")
+    known = _count(len(ids), "vulnerabilidad conocida", "vulnerabilidades conocidas")
+    return f": {known} ({shown})"
+
+
 def review(
     source: Path,
     base: str,
@@ -234,11 +313,13 @@ def review(
     measured: Coverage | None = None,
     minimum: int = MIN_COVERAGE,
     generated: Codegen | None = None,
+    lookup: Lookup | None = None,
 ) -> tuple[Finding, ...]:
     """Todos los controles sobre la propuesta `tree`, hecha sobre el árbol `base`."""
     return (
         test_diff(source, base, tree),
         dependencies(source, base, tree),
+        new_dependencies(source, base, tree, lookup),
         coverage(source, base, tree, measured, minimum),
         codegen(source, tree, generated),
     )

@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from fragua import stacks
+from fragua import osv, stacks
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
+from fragua.errors import FraguaError
 from fragua.gitio import git
 from fragua.home import Home, default_home
 from fragua.sandbox import SandboxError, check_docker, ensure_image
@@ -54,6 +55,16 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Home:
     monkeypatch.setenv("FRAGUA_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("FRAGUA_GITHUB_TOKEN", raising=False)
     return default_home()
+
+
+@pytest.fixture(autouse=True)
+def no_osv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ningún test consulta OSV por internet: el que la necesite, la reemplaza."""
+
+    def offline(packages: object, client: object = None) -> list[tuple[str, ...]]:
+        raise FraguaError("sin red en los tests")
+
+    monkeypatch.setattr(osv, "lookup", offline)
 
 
 @pytest.fixture(scope="session")

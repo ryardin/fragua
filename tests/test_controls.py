@@ -347,6 +347,7 @@ def test_review_runs_every_control(tmp_path: Path) -> None:
     assert [item.name for item in controls.review(repo, base, tree)] == [
         TEST_DIFF,
         DEPENDENCIES,
+        controls.NEW_DEPENDENCIES,
         controls.COVERAGE,
         controls.CODEGEN,
     ]

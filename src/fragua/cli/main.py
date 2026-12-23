@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import typer
 
+from fragua import osv
 from fragua.app.checks import CheckClient, CiWait
 from fragua.app.create import exchange, manifest_server
 from fragua.app.credentials import AppCredentials
@@ -660,7 +661,7 @@ def _reviewer(
         job: Job, source: Path, base: str, tree: str, verified: Verification
     ) -> tuple[Finding, ...]:
         minimum = load_pinned(config_repo).config.min_diff_coverage(job.repo.name)
-        return review(source, base, tree, verified.coverage, minimum, verified.codegen)
+        return review(source, base, tree, verified.coverage, minimum, verified.codegen, osv.lookup)
 
     return reviewed
 
@@ -960,6 +961,7 @@ class _Workshop:
                 outcome.coverage,
                 config.min_diff_coverage(entry.name),
                 outcome.codegen,
+                osv.lookup,
             )
         proposal = Proposal(
             repo=entry.name,

@@ -81,3 +81,5 @@ class Profile:
     """Archivos que fijan cada dependencia con su versión exacta y su hash."""
     coverage: CoverageTool | None = None
     """None si todavía no se mide la cobertura en este lenguaje."""
+    ecosystem: str | None = None
+    """Cómo nombra OSV a su registro de paquetes, como `PyPI`. None si no tiene."""
