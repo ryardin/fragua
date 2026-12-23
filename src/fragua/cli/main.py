@@ -57,6 +57,7 @@ from fragua.config.loader import (
 )
 from fragua.config.models import Mode, RepoEntry
 from fragua.connect import RepoSource, discard, prepare, register, update_source
+from fragua.controls import Finding, review
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
 from fragua.evals.datasets import load_dataset
@@ -121,7 +122,7 @@ from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
 from fragua.state.store import WorkState
 from fragua.tidy import Tidy, describe
-from fragua.work import Coding, NoBudget, Retry, Solution
+from fragua.work import Coding, NoBudget, Retry, Solution, tree_of
 from fragua.workspace import open_workspace
 
 spanish.apply()
@@ -935,6 +936,9 @@ class _Workshop:
             retry.tree if retry else None,
         )
         spent = (e.cost_usd for e in self.ledger.entries() if e.run_id == run.run_id)
+        findings: tuple[Finding, ...] = ()
+        if outcome.status is Status.SOLVED:
+            findings = review(source, tree_of(source, commit), outcome.attempts[-1].tree)
         proposal = Proposal(
             repo=entry.name,
             issue=found,
@@ -943,6 +947,7 @@ class _Workshop:
             cost_usd=sum(spent, Decimal(0)),
             seconds=time.monotonic() - started,
             notices=tuple(progress.notices),
+            controls=findings,
         )
         return proposal, save(default_home().proposals, run.run_id, proposal, utc_now())
 

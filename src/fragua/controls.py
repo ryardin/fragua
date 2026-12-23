@@ -1,0 +1,165 @@
+"""Controles de Fragua sobre una propuesta: reglas fijas, sin el modelo.
+
+Cada uno mira la propuesta (un árbol de la copia del repo) contra su base y da un resultado:
+
+- `fragua/test-diff`: si cambia o borra comprobaciones de tests que ya existían. Es un riesgo
+  que una persona tiene que mirar (`test-assertions-changed`), no una falla.
+- `fragua/dependencies`: si las dependencias que agrega o cambia piden una versión exacta y, si
+  el repo usa lockfile, si también lo actualiza. Si no, falla.
+
+Lo que depende del lenguaje (qué es una comprobación, cómo se declaran las dependencias) lo
+responde cada perfil de `fragua.stacks`. En `fragua run` cada control se publica en el PR como un
+check, y si alguno falla el Coder lo corrige como con la CI.
+"""
+
+import difflib
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Final
+
+from fragua import stacks
+from fragua.connect import BareRepoFiles
+from fragua.errors import FraguaError
+from fragua.gitio import git
+
+TEST_DIFF: Final = "fragua/test-diff"
+DEPENDENCIES: Final = "fragua/dependencies"
+_LISTED: Final = 20
+
+
+class Verdict(StrEnum):
+    PASSED = "pasó"
+    RISK = "riesgo"
+    """No falla, pero una persona tiene que mirarlo."""
+    FAILED = "falló"
+    NOT_APPLICABLE = "no aplica"
+
+
+@dataclass(frozen=True)
+class Finding:
+    name: str
+    verdict: Verdict
+    title: str
+    details: tuple[str, ...] = ()
+
+
+def _changed(source: Path, base: str, tree: str) -> list[str]:
+    listing = git(source, "diff-tree", "-r", "-z", "--no-renames", "--name-only", base, tree)
+    return [path for path in listing.split("\0") if path]
+
+
+def _text(files: BareRepoFiles, paths: frozenset[str], path: str) -> list[str]:
+    return files.read(path).replace("\r\n", "\n").splitlines() if path in paths else []
+
+
+def test_diff(source: Path, base: str, tree: str) -> Finding:
+    """Las comprobaciones que la propuesta cambia o borra en tests que ya existían."""
+    before, after = BareRepoFiles(source, base), BareRepoFiles(source, tree)
+    old_paths, new_paths = before.paths(), after.paths()
+    touched: list[str] = []
+    for path in _changed(source, base, tree):
+        if path not in old_paths or not stacks.is_test(path):
+            continue
+        old, new = _text(before, old_paths, path), _text(after, new_paths, path)
+        added = {line.strip() for line in new}
+        for tag, start, end, _, _ in difflib.SequenceMatcher(None, old, new).get_opcodes():
+            if tag not in ("replace", "delete"):
+                continue
+            for line in old[start:end]:
+                # Una línea que solo cambió de sangría o de lugar sigue comprobando lo mismo.
+                if line.strip() not in added and stacks.is_assertion(path, line):
+                    touched.append(f"`{path}`: `{line.strip()}`")
+    if not touched:
+        return Finding(TEST_DIFF, Verdict.PASSED, "No cambia comprobaciones de tests existentes")
+    return Finding(
+        TEST_DIFF,
+        Verdict.RISK,
+        f"Cambia o borra {len(touched)} comprobaciones de tests que ya existían "
+        "(test-assertions-changed): revisá que no se hayan relajado",
+        _listed(touched),
+    )
+
+
+def _declared(source: Path, version: str) -> tuple[dict[str, str], frozenset[str]]:
+    files = BareRepoFiles(source, version)
+    paths = files.paths()
+    found: dict[str, str] = {}
+    for profile in stacks.PROFILES.values():
+        if profile.dependencies is None or not profile.recognizes(paths):
+            continue
+        for name, wanted in profile.dependencies(files, paths).items():
+            found[f"{profile.name}:{name}"] = wanted
+    return found, paths
+
+
+def dependencies(source: Path, base: str, tree: str) -> Finding:
+    """Cada dependencia nueva o cambiada pide una versión exacta y queda en el lockfile."""
+    try:
+        old, _ = _declared(source, base)
+    except FraguaError as exc:
+        return Finding(DEPENDENCIES, Verdict.NOT_APPLICABLE, f"No se pudo leer la base: {exc}")
+    try:
+        new, paths = _declared(source, tree)
+    except FraguaError as exc:
+        return Finding(DEPENDENCIES, Verdict.FAILED, f"Un manifiesto no se puede leer: {exc}")
+    changed = {key: wanted for key, wanted in new.items() if old.get(key) != wanted}
+    if not changed:
+        return Finding(DEPENDENCIES, Verdict.PASSED, "No agrega ni cambia dependencias")
+    problems: list[str] = []
+    for key, wanted in sorted(changed.items()):
+        stack, name = key.split(":", 1)
+        if not stacks.PROFILES[stack].pinned(wanted):
+            shown = wanted or "sin versión"
+            problems.append(f"`{name}` pide `{shown}`: tiene que ser una versión exacta")
+    touched = set(_changed(source, base, tree))
+    for stack in sorted({key.split(":", 1)[0] for key in changed}):
+        locks = [lock for lock in stacks.PROFILES[stack].lockfiles if lock in paths]
+        if locks and not touched.intersection(locks):
+            problems.append(f"cambian dependencias y no se actualizó `{locks[0]}`")
+    names = ", ".join(f"`{key.split(':', 1)[1]}`" for key in sorted(changed))
+    if problems:
+        return Finding(
+            DEPENDENCIES,
+            Verdict.FAILED,
+            f"Las dependencias no quedan fijadas: {len(problems)} problemas",
+            _listed(problems),
+        )
+    return Finding(DEPENDENCIES, Verdict.PASSED, f"Dependencias fijadas: {names}")
+
+
+def review(source: Path, base: str, tree: str) -> tuple[Finding, ...]:
+    """Todos los controles sobre la propuesta `tree`, hecha sobre el árbol `base`."""
+    return (test_diff(source, base, tree), dependencies(source, base, tree))
+
+
+def failed(findings: Iterable[Finding]) -> tuple[Finding, ...]:
+    return tuple(item for item in findings if item.verdict is Verdict.FAILED)
+
+
+def _listed(items: list[str]) -> tuple[str, ...]:
+    if len(items) <= _LISTED:
+        return tuple(items)
+    return (*items[:_LISTED], f"y {len(items) - _LISTED} más")
+
+
+def describe(finding: Finding) -> str:
+    """El control en markdown: su resultado y el detalle, para el informe o el check."""
+    lines = [f"- `{finding.name}`: {finding.verdict}. {finding.title}."]
+    lines += [f"  - {detail}" for detail in finding.details]
+    return "\n".join(lines)
+
+
+def evidence(findings: Iterable[Finding]) -> str:
+    """Lo que fallaron los controles, para que el Coder lo corrija."""
+    return "\n".join(describe(item) for item in findings)
+
+
+CONCLUSIONS: Final[Mapping[Verdict, str]] = {
+    Verdict.PASSED: "success",
+    Verdict.RISK: "neutral",
+    Verdict.FAILED: "failure",
+    Verdict.NOT_APPLICABLE: "neutral",
+}
+"""Cómo queda cada resultado como check de GitHub."""

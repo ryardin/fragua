@@ -20,6 +20,7 @@ class EffectKind(StrEnum):
     PULL_REQUEST = "pull_request"
     LABEL = "label"
     COMMENT = "comment"
+    CHECK = "check"
     MERGE = "merge"
     DEPLOY = "deploy"
 

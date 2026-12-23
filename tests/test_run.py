@@ -366,6 +366,7 @@ class FakeWriter:
     pull: PullState = PullState.OPEN
     fail_on: str = ""
     open: bool = True
+    checks: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
@@ -405,6 +406,11 @@ class FakeWriter:
 
     def issue_open(self, repo: str, number: int) -> bool:
         return self.open
+
+    def check_run(
+        self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
+    ) -> None:
+        self.checks.append((sha, name, conclusion))
 
 
 @dataclass

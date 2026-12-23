@@ -75,6 +75,10 @@ class GitHubWriter(Protocol):
 
     def issue_open(self, repo: str, number: int) -> bool: ...
 
+    def check_run(
+        self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
+    ) -> None: ...
+
 
 class NotWriting(FraguaError):
     """El repo dejó de estar en modo normal: la escritura quedó como propuesta."""
@@ -144,6 +148,14 @@ class GuardedIssue:
 
     def pull_state(self, number: int) -> PullState:
         return self.writer.pull_state(self.repo, number)
+
+    def check(self, sha: str, name: str, conclusion: str, title: str, summary: str) -> None:
+        self._write(
+            EffectKind.CHECK,
+            f"#{self.number}: check `{name}` en {sha[:12]}",
+            lambda: self.writer.check_run(self.repo, sha, name, conclusion, title, summary),
+            summary,
+        )
 
     def is_open(self) -> bool:
         return self.writer.issue_open(self.repo, self.number)

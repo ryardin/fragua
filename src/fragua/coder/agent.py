@@ -66,6 +66,8 @@ class Previous(StrEnum):
     """La base cambió y la propuesta ya no aplica: la evidencia es el cambio anterior."""
     STALE = "stale"
     """La base cambió y con ella fallan los tests: la evidencia es la verificación."""
+    CONTROLS = "controls"
+    """Los controles de Fragua marcaron la propuesta: la evidencia es lo que marcaron."""
 
 
 class NewTests(StrEnum):
@@ -181,6 +183,13 @@ def _previous(task: Task) -> list[str | Untrusted]:
                 "versión actual del repo. Con los cambios nuevos del repo, la verificación falla. "
                 "Corregí la causa sin deshacer lo que sirve:",
                 Untrusted(task.evidence, "verificación"),
+            ]
+        case Previous.CONTROLS:
+            return [
+                "Ya hiciste un cambio para este pedido y está aplicado en la copia. Pasó los "
+                "tests, pero los controles de Fragua lo marcaron. Corregí lo que indican sin "
+                "deshacer lo que sirve:",
+                Untrusted(task.evidence, "controles de Fragua"),
             ]
 
 

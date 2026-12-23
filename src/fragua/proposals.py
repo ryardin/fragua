@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from fragua.coder.agent import Attempt, NewTests, Outcome, Status
 from fragua.coder.verify import Verification, failures
+from fragua.controls import Finding, describe
 from fragua.github import Issue
 from fragua.gitio import GitError, git, git_bytes
 from fragua.obs.redact import redact_text
@@ -39,6 +40,8 @@ class Proposal:
     cost_usd: Decimal
     seconds: float
     notices: tuple[str, ...] = ()
+    controls: tuple[Finding, ...] = ()
+    """Los controles de Fragua sobre la propuesta aceptada."""
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,8 @@ def render(proposal: Proposal) -> str:
     if outcome.files:
         parts += ["## Archivos", "\n".join(f"- {path}" for path in outcome.files)]
         parts += ["## Tests", _tests(outcome)]
+    if proposal.controls:
+        parts += ["## Controles", "\n".join(describe(item) for item in proposal.controls)]
     if len(outcome.attempts) > 1 or outcome.status is Status.EXHAUSTED:
         history = (_attempt(n, item) for n, item in enumerate(outcome.attempts, 1))
         parts += ["## Intentos", "\n".join(history)]
