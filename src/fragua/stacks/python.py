@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from typing import Final, cast
 
 from fragua.errors import FraguaError
-from fragua.stacks.base import CoverageTool, Detection, InstallPlan, Profile, RepoFiles
+from fragua.stacks.base import Detection, InstallPlan, Profile, RepoFiles
 
 NAME: Final = "python"
 COMPILE_ONLY: Final = "python -m compileall -q ."
@@ -19,19 +19,6 @@ _TEST_GROUPS: Final = ("dev", "develop", "test", "tests", "testing")
 _REQUIREMENTS: Final = re.compile(
     r"(requirements/)?(requirements|base|main|(requirements[-_.])?(dev|tests?|testing)"
     r"([-_.]requirements)?)\.txt"
-)
-_COVERAGE: Final = "/tmp/fragua-coverage"  # noqa: S108 - dentro del sandbox
-_COVERAGE_RC: Final = f"{_COVERAGE}.rc"
-# Cada proceso de Python lo registra en su archivo; el informe los junta (ver `images/python`).
-_MEASURE: Final = CoverageTool(
-    prepare=(
-        f"rm -rf {_COVERAGE} && mkdir -p {_COVERAGE} && "
-        f"printf '[run]\\nparallel = True\\ndata_file = {_COVERAGE}/data\\n' > {_COVERAGE_RC}"
-    ),
-    environment={"COVERAGE_PROCESS_START": _COVERAGE_RC, "PYTHONPATH": "/opt/fragua-coverage"},
-    report=lambda paths: shlex.join(
-        ["/usr/local/bin/python3", "/opt/fragua-coverage/coverage_report.py", *paths]
-    ),
 )
 # Con ruta completa: un repo puede traer su propia versión, que quedaría antes en el PATH.
 _UV: Final = "/usr/local/bin/uv"
@@ -309,5 +296,4 @@ PROFILE: Final = Profile(
     dependencies=_dependencies,
     pinned=_pinned,
     lockfiles=("uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"),
-    coverage=_MEASURE,
 )

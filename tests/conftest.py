@@ -1,14 +1,17 @@
 import os
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from fragua import stacks
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.gitio import git
 from fragua.home import Home, default_home
 from fragua.sandbox import SandboxError, check_docker, ensure_image
 from fragua.scaffold import TEMPLATES
+from fragua.stacks import CoverageTool, python
 from tests.fakes import FakeClock, MemoryTraceSink
 
 TEMPLATE = TEMPLATES / "fragua-config"
@@ -95,3 +98,19 @@ def clock() -> FakeClock:
 @pytest.fixture
 def sink() -> MemoryTraceSink:
     return MemoryTraceSink()
+
+
+MEASURABLE = "medible"
+"""Un perfil de prueba que sabe medir la cobertura: ningún perfil real lo hace todavía."""
+
+
+@pytest.fixture
+def measurable(monkeypatch: pytest.MonkeyPatch) -> str:
+    tool = CoverageTool(
+        prepare="preparar-medicion",
+        environment={"MEDIR": "1"},
+        report=lambda paths: " ".join(("informe", *paths)),
+    )
+    profile = replace(python.PROFILE, name=MEASURABLE, coverage=tool)
+    monkeypatch.setitem(stacks.PROFILES, MEASURABLE, profile)  # pyright: ignore[reportArgumentType]
+    return MEASURABLE
