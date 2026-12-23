@@ -43,7 +43,6 @@ def test_without_new_dependencies_it_passes(tmp_path: Path) -> None:
     )
 
 
-@pytest.mark.scenario("SUP-003-S1")
 def test_every_new_or_updated_dependency_is_a_risk(tmp_path: Path) -> None:
     asked = Recorder()
     result = found(tmp_path, "requests==2.31.0\n", "requests==2.32.0\nhttpx==0.27.0\n", asked)
