@@ -275,6 +275,7 @@ PROFILE: Final = Profile(
     recognizes=lambda paths: any(manifest in paths for manifest in _MANIFESTS),
     detect=_detect,
     install=_install,
+    ecosystem="PyPI",
     registries=("pypi.org:443", "files.pythonhosted.org:443"),
     code=re.compile(r"\.py$"),
     tests=re.compile(r"(^|/)tests?/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$"),

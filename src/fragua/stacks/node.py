@@ -116,6 +116,7 @@ PROFILE: Final = Profile(
     recognizes=lambda paths: "package.json" in paths,
     detect=_detect,
     install=_install,
+    ecosystem="npm",
     registries=("registry.npmjs.org:443", "registry.yarnpkg.com:443"),
     code=re.compile(r"\.[cm]?[jt]sx?$"),
     tests=re.compile(r"(^|/)(tests?|__tests__|specs?)/|\.(test|spec)\.[cm]?[jt]sx?$"),
