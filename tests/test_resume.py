@@ -3,7 +3,7 @@
 import signal
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -24,6 +24,8 @@ from fragua.coder.agent import Attempt, NewTests, Outcome, Previous, Status
 from fragua.coder.propose import Project
 from fragua.coder.verify import Verification
 from fragua.config.models import Mode, RepoEntry
+from fragua.controls import COVERAGE, Finding, Verdict
+from fragua.coverage import Measured
 from fragua.errors import Cancelled, FraguaError
 from fragua.github import Issue
 from fragua.gitio import git
@@ -671,6 +673,30 @@ def test_a_pr_left_open_is_resumed_without_opening_another(
     assert bench.verified == [(history.base, history.proposal)]
     assert bench.waited == ["pr1"]
     assert bench.asked == []
+
+
+def test_a_resumed_pr_is_reviewed_with_what_was_measured(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    config = config_with(tmp_path, Mode.NORMAL)
+    crashed(setup.state, setup.clock, "in-progress", pull_checkpoint(history))
+    setup.clock.advance(LEASE_TTL)
+    item = setup.state.unfinished(setup.clock.now)[0]
+    measured = Measured({})
+    bench = Bench(history, history.base, verdict=Verification("passed", "", measured))
+    seen: list[tuple[int, str, str, object]] = []
+
+    def review(
+        job: Job, source: Path, base: str, tree: str, coverage: object
+    ) -> tuple[Finding, ...]:
+        seen.append((job.issue.number, base, tree, coverage))
+        return (Finding(COVERAGE, Verdict.FAILED, "Faltan tests"),)
+
+    worker = replace(bench.coding(setup.messages, max_retries=0), review=review)
+    assert setup.taker(config, worker=worker).resume(item, config.repo(REPO))
+    assert seen == [(7, history.tree(history.base), history.proposal, measured)]
+    # Lo que marcan los controles al retomar se publica y se corrige como siempre.
+    assert ("pr1", COVERAGE, "failure") in setup.writer.checks
 
 
 @pytest.mark.scenario("CHK-002-S1")

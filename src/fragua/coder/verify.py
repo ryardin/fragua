@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from fragua import stacks
+from fragua.coverage import Coverage
 from fragua.sandbox import CommandResult
 
 _COLOR: Final = re.compile(r"\x1b\[[0-9;]*m")
@@ -20,6 +21,8 @@ def failures(output: str) -> frozenset[str]:
 class Verification:
     result: Literal["passed", "no_new_failures", "failed"]
     output: str
+    coverage: Coverage | None = None
+    """Qué líneas cambiadas corren los tests, si se midió."""
 
     @property
     def accepted(self) -> bool:

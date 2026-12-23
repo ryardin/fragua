@@ -11,6 +11,8 @@ from fragua.coder.draft import Draft
 from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
 from fragua.config.models import ToolName
+from fragua.connect import BareRepoFiles
+from fragua.coverage import Coverage, Measured, changed_lines, measure
 from fragua.errors import Cancelled, FraguaError
 from fragua.obs.trace import RunContext
 from fragua.sandbox import CommandResult, Limits, Sandbox, cannot_launch
@@ -74,7 +76,13 @@ def propose(
             return replace(outcome, status=Status.INTERRUPTED, error=Cancelled(CANCELLED))
         result = _without_fix(baseline, output)
     run.emit("new_tests_checked", {"result": result.value, "files": len(changed)})
-    return replace(outcome, new_tests=result)
+    outcome = replace(outcome, new_tests=result)
+    tree = outcome.attempts[-1].tree if outcome.attempts else outcome.tree
+    try:
+        measured = _coverage(run, project, task.test_command, tree, workspace, notify)
+    except KeyboardInterrupt:
+        return replace(outcome, status=Status.INTERRUPTED, error=Cancelled(CANCELLED))
+    return replace(outcome, coverage=measured)
 
 
 def check(
@@ -91,7 +99,30 @@ def check(
         baseline = _baseline(run, project, test_command, sandbox)
     notify("Verificando la propuesta en un entorno limpio…")
     with workspace(tree, 1) as clean:
-        return judge(baseline, clean.run(test_command, project.test_timeout))
+        verification = judge(baseline, clean.run(test_command, project.test_timeout))
+    if not verification.accepted:
+        return verification
+    measured = _coverage(run, project, test_command, tree, workspace, notify)
+    return replace(verification, coverage=measured)
+
+
+def _coverage(
+    run: RunContext,
+    project: Project,
+    test_command: str,
+    tree: str,
+    workspace: Callable[[str, int], AbstractContextManager[Sandbox]],
+    notify: Callable[[str], None],
+) -> Coverage | None:
+    """Qué líneas cambiadas corren los tests. `None` si no hay nada que medir."""
+    lines = changed_lines(project.source, project.commit, tree)
+    if not lines or not stacks.has_tests(BareRepoFiles(project.source, tree).paths()):
+        return None
+    notify("Midiendo qué líneas cambiadas corren los tests…")
+    with workspace(tree, 1) as clean:
+        measured = measure(clean, project.stack, test_command, project.test_timeout, tuple(lines))
+    run.emit("coverage_measured", {"measured": isinstance(measured, Measured)})
+    return measured
 
 
 def _workspaces(

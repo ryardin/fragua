@@ -81,6 +81,11 @@ class FraguaConfig:
                 return entry
         raise UnregisteredRepo(f"el repo `{name}` no está registrado en {REPOS}")
 
+    def min_diff_coverage(self, name: str) -> int:
+        """El mínimo de cobertura de las líneas cambiadas: el del repo o, si no tiene, el global."""
+        own = self.repo(name).min_diff_coverage
+        return self.policies.controls.min_diff_coverage if own is None else own
+
 
 @dataclass(frozen=True)
 class PinnedConfig:

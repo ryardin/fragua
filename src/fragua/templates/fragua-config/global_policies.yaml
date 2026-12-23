@@ -33,3 +33,7 @@ checkpoints:
   max_base_commits: 20 # o si la rama base tiene más commits nuevos sobre los archivos del cambio
   purge_days: 30 # se borra a los 30 días, o antes si el issue se cierra
   archived_purge_days: 90 # los archivados, a los 90
+
+# Controles de Fragua sobre cada propuesta, publicados como checks `fragua/...` en el PR.
+controls:
+  min_diff_coverage: 80 # % de las líneas de código cambiadas que tienen que correr los tests

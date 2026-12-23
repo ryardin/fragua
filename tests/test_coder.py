@@ -1,4 +1,4 @@
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -20,6 +20,7 @@ from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.config.models import CoderPolicy, ToolName
+from fragua.coverage import FileLines, Measured, Unmeasured
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import git
 from fragua.llm.messages import (
@@ -232,7 +233,9 @@ class FakeRunner:
     result: CommandResult = field(default_factory=lambda: CommandResult(0, "ok", False))
     log: list[tuple[str, ...]] = field(default_factory=list[tuple[str, ...]])
 
-    def run(self, command: str, timeout: float) -> CommandResult:
+    def run(
+        self, command: str, timeout: float, environment: Mapping[str, str] | None = None
+    ) -> CommandResult:
         self.log.append(("run", command))
         return self.result
 
@@ -598,7 +601,8 @@ def test_proposal_from_start_to_finish(scene: Scene, image: str, tmp_path: Path)
     assert isinstance(seen, ToolResults)
     assert "OK" in seen.results[0].output.text
     assert "a + b" in seen.results[0].output.text
-    assert len(notes) == 4
+    assert len(notes) == 5
+    assert notes[-1] == "Midiendo qué líneas cambiadas corren los tests…"
 
 
 CHECK = (
@@ -656,6 +660,11 @@ def test_new_tests_are_run_without_the_fix(
     )
     assert outcome.status is Status.SOLVED, outcome
     assert outcome.new_tests is expected
+    # Con tests, se mide qué líneas cambiadas corren: la de `suma` corre.
+    if files:
+        assert outcome.coverage == Measured({"app.py": FileLines(frozenset({1, 2}), frozenset())})
+    else:
+        assert outcome.coverage is None
     (checked,) = [e for e in sink.events if e.event == "new_tests_checked"]
     assert checked.data["result"] == expected.value
     without = [e for e in sink.events if e.event == "repo_without_tests"]
@@ -748,7 +757,9 @@ def test_a_new_request_talks_about_no_earlier_work(scene: Scene) -> None:
 class StoppedRunner(FakeRunner):
     """Un comando que se corta con Ctrl+C."""
 
-    def run(self, command: str, timeout: float) -> CommandResult:
+    def run(
+        self, command: str, timeout: float, environment: Mapping[str, str] | None = None
+    ) -> CommandResult:
         raise KeyboardInterrupt
 
 
@@ -835,6 +846,68 @@ def test_ctrl_c_while_checking_the_new_tests_keeps_the_proposal(
     assert isinstance(outcome.error, Cancelled)
     assert outcome.attempts[-1].tree == outcome.tree
     assert len(spaces.opened) == 2
+
+
+@dataclass(frozen=True)
+class ChangesTheCode:
+    """Un Coder que arregla el código, agrega un test y termina con la propuesta aceptada."""
+
+    def solve(
+        self, run: RunContext, task: Task, toolbox: Toolbox, baseline: CommandResult, verify: object
+    ) -> Outcome:
+        draft = toolbox.bench.draft
+        draft.replace("app.py", "a - b", "a + b")
+        draft.create("tests/test_nuevo.py", "def test_x():\n    assert True\n")
+        attempt = Attempt("Listo", draft.tree, PASSED)
+        return Outcome(Status.SOLVED, "Listo", draft.diff(), (), (attempt,), tree=draft.tree)
+
+
+def test_the_changed_lines_are_measured_in_another_clean_sandbox(
+    run: RunContext, source: Path, sink: MemoryTraceSink, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spaces = Workspaces()
+    monkeypatch.setattr(propose_module, "open_workspace", spaces)
+    project = Project("python", source, "HEAD", "r")
+    notes: list[str] = []
+    outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, notes.append)
+    assert outcome.status is Status.SOLVED
+    # El sandbox falso no imprime un informe: queda sin medir, con el motivo.
+    assert outcome.coverage == Unmeasured("no se pudo leer el resultado de la medición")
+    assert spaces.opened[-1] == outcome.attempts[-1].tree
+    assert len(spaces.opened) == 3
+    assert notes[-1] == "Midiendo qué líneas cambiadas corren los tests…"
+    (measured,) = [e for e in sink.events if e.event == "coverage_measured"]
+    assert measured.data == {"measured": False}
+
+
+def test_ctrl_c_while_measuring_keeps_the_proposal(
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spaces = Workspaces(stop_on=3)
+    monkeypatch.setattr(propose_module, "open_workspace", spaces)
+    project = Project("python", source, "HEAD", "r")
+    outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, lambda _: None)
+    assert outcome.status is Status.INTERRUPTED
+    assert isinstance(outcome.error, Cancelled)
+    assert outcome.new_tests is not None
+
+
+def test_an_accepted_proposal_on_the_base_is_also_measured(
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = Draft(source, "HEAD")
+    draft.replace("app.py", "a - b", "a + b")
+    draft.create("tests/test_nuevo.py", "def test_x():\n    assert True\n")
+    spaces = Workspaces()
+    monkeypatch.setattr(propose_module, "open_workspace", spaces)
+    notes: list[str] = []
+    verification = check(
+        run, Project("python", source, "HEAD", "r"), "pytest", draft.tree, notes.append
+    )
+    assert verification.accepted
+    assert verification.coverage == Unmeasured("no se pudo leer el resultado de la medición")
+    assert notes[-1] == "Midiendo qué líneas cambiadas corren los tests…"
+    assert spaces.opened == ["HEAD", draft.tree, draft.tree]
 
 
 @pytest.mark.parametrize(("code", "accepted"), [(0, True), (1, False)])
