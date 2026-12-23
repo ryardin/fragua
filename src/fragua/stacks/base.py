@@ -59,3 +59,11 @@ class Profile:
     """Otras variables para que sus instaladores usen el proxy."""
     offline_environment: Mapping[str, str] = field(default_factory=dict[str, str])
     """Variables para los pasos de instalación sin red."""
+    assertion: re.Pattern[str] | None = None
+    """Una línea de test que comprueba algo, como `assert x == 1`."""
+    dependencies: Callable[[RepoFiles, frozenset[str]], Mapping[str, str]] | None = None
+    """Las dependencias que declaran los manifiestos: nombre y versión pedida."""
+    pinned: Callable[[str], bool] = lambda version: True
+    """Si la versión pedida es una sola, exacta."""
+    lockfiles: tuple[str, ...] = ()
+    """Archivos que fijan cada dependencia con su versión exacta y su hash."""

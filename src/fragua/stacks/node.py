@@ -75,6 +75,42 @@ def _install(files: RepoFiles, paths: frozenset[str], test_command: str) -> Inst
     return InstallPlan(tuple(sorted(manifests)), (install, cleanup), ())
 
 
+_SECTIONS: Final = ("dependencies", "devDependencies", "optionalDependencies")
+_EXACT: Final = re.compile(r"=?v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]*)?")
+
+
+def _dependencies(files: RepoFiles, paths: frozenset[str]) -> Mapping[str, str]:
+    """Lo que piden los package.json del repo, fuera de `node_modules`."""
+    found: dict[str, set[str]] = {}
+    for path in sorted(paths):
+        parts = path.split("/")
+        if parts[-1] != "package.json" or "node_modules" in parts:
+            continue
+        try:
+            manifest = _table(json.loads(files.read(path)))
+        except ValueError as exc:
+            raise FraguaError(f"{path} no se puede leer: {exc}") from exc
+        for section in _SECTIONS:
+            for name, version in _table(manifest.get(section)).items():
+                found.setdefault(name, set()).add(str(version))
+    return {name: " | ".join(sorted(versions)) for name, versions in found.items()}
+
+
+def _pinned(version: str) -> bool:
+    """`1.2.3` sí; `^1.2.3`, `~1.2`, `latest` o `*`, no."""
+    for part in version.split(" | "):
+        text = part.strip()
+        if text.startswith("npm:"):
+            text = text.rpartition("@")[2]
+        if text.startswith(("file:", "link:", "workspace:")):
+            continue
+        if re.search(r"#[0-9a-f]{40}$", text):
+            continue
+        if not _EXACT.fullmatch(text):
+            return False
+    return True
+
+
 PROFILE: Final = Profile(
     name=NAME,
     recognizes=lambda paths: "package.json" in paths,
@@ -93,4 +129,19 @@ PROFILE: Final = Profile(
     ),
     proxy_variables=("YARN_HTTP_PROXY", "YARN_HTTPS_PROXY"),
     proxy_environment={"NODE_USE_ENV_PROXY": "1"},
+    assertion=re.compile(
+        r"(^|[^\w.$])(expect|assert)(\.\w+)*\s*\(|\.should\b|\.to(\.\w+)+"
+        r"|\bt\.(is|not|deepEqual|notDeepEqual|equal|notEqual|true|false|truthy|falsy|ok|notOk"
+        r"|same|throws|throwsAsync|notThrows|match|regex|snapshot|assert)\s*\("
+    ),
+    dependencies=_dependencies,
+    pinned=_pinned,
+    lockfiles=(
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+    ),
 )

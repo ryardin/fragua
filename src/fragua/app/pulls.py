@@ -85,6 +85,8 @@ class _Comparison(BaseModel):
     commits: list[_Commit]
 
 
+_MAX_TITLE: Final = 255
+_MAX_SUMMARY: Final = 60_000
 AGENT_PREFIX: Final = "agent/"
 """Las ramas que crea Fragua."""
 
@@ -172,6 +174,20 @@ class PullClient:
         if pull.merged:
             return PullState.MERGED
         return PullState.OPEN if pull.state == "open" else PullState.CLOSED
+
+    def check_run(
+        self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
+    ) -> None:
+        """Publica un check ya terminado sobre el commit: así se ve en el PR."""
+        body: dict[str, object] = {
+            "name": name,
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": conclusion,
+            "output": {"title": title[:_MAX_TITLE], "summary": summary[:_MAX_SUMMARY]},
+        }
+        response = self._request("POST", f"/repos/{repo}/check-runs", repo, body)
+        expect(response, HTTPStatus.CREATED, f"publicar el check {name}")
 
     def agent_branches(self, repo: str) -> list[str]:
         """Las ramas `agent/...` del repo (hasta 100)."""
@@ -278,6 +294,11 @@ class RepoWriter:
 
     def issue_open(self, repo: str, number: int) -> bool:
         return self.issues.is_open(repo, number)
+
+    def check_run(
+        self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
+    ) -> None:
+        self.pulls.check_run(repo, sha, name, conclusion, title, summary)
 
     def agent_branches(self, repo: str) -> list[str]:
         return self.pulls.agent_branches(repo)

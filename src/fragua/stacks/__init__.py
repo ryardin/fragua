@@ -28,6 +28,7 @@ __all__ = [
     "detect",
     "failures",
     "has_tests",
+    "is_assertion",
     "is_test",
     "missing_tool",
     "profile",
@@ -100,6 +101,13 @@ def has_tests(paths: Iterable[str]) -> bool:
     """Si hay al menos un test escrito en el lenguaje de algún perfil."""
     return any(
         each.tests.search(path) and each.code.search(path) for path in paths for each in _ALL
+    )
+
+
+def is_assertion(path: str, line: str) -> bool:
+    """Si la línea de un test comprueba algo, según el perfil del lenguaje del archivo."""
+    return any(
+        each.assertion and each.code.search(path) and each.assertion.search(line) for each in _ALL
     )
 
 

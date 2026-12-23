@@ -181,6 +181,95 @@ def _install(files: RepoFiles, paths: frozenset[str], test_command: str) -> Inst
     return InstallPlan(tuple(sorted(manifests)), tuple(online), tuple(offline))
 
 
+_REQUIREMENT: Final = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*([^;]*?)\s*(?:;.*)?"
+)
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _requirement(text: str) -> tuple[str, str] | None:
+    """`requests>=2 ; python_version>"3"` → (`requests`, `>=2`). None si no es un paquete."""
+    line = re.split(r"\s+#", text.strip())[0].strip()
+    if not line or line.startswith("-"):
+        return None
+    found = _REQUIREMENT.fullmatch(line)
+    if found is None:
+        return None
+    # Las opciones de una línea de requirements, como `--hash`, no son parte de la versión.
+    version = re.split(r"\s+--", found.group(2))[0].strip()
+    return _normalized(found.group(1)), version
+
+
+def _poetry(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    table = _table(value)
+    if isinstance(version := table.get("version"), str):
+        return version
+    if isinstance(url := table.get("git"), str):
+        rev = table.get("rev")
+        return f"@ git+{url}" + (f"@{rev}" if isinstance(rev, str) else "")
+    if isinstance(path := table.get("path"), str):
+        return f"@ file:{path}"
+    return ""
+
+
+def _dependencies(files: RepoFiles, paths: frozenset[str]) -> Mapping[str, str]:
+    """Lo que piden los manifiestos de la raíz: requirements, pyproject.toml y setup.cfg."""
+    found: dict[str, set[str]] = {}
+
+    def add(name: str, version: str) -> None:
+        found.setdefault(name, set()).add(version)
+
+    for path in sorted(p for p in paths if _REQUIREMENTS.fullmatch(p)):
+        for line in files.read(path).replace("\\\n", " ").splitlines():
+            if item := _requirement(line):
+                add(*item)
+    if "pyproject.toml" in paths:
+        pyproject = _pyproject(files, "pyproject.toml")
+        project = _table(pyproject.get("project"))
+        listed = _strings(project.get("dependencies"))
+        for group in (project.get("optional-dependencies"), pyproject.get("dependency-groups")):
+            for items in _table(group).values():
+                listed += _strings(items)
+        for text in listed:
+            if item := _requirement(text):
+                add(*item)
+        poetry = _table(_table(pyproject.get("tool")).get("poetry"))
+        tables = [poetry.get("dependencies"), poetry.get("dev-dependencies")]
+        tables += [_table(g).get("dependencies") for g in _table(poetry.get("group")).values()]
+        for table in tables:
+            for name, value in _table(table).items():
+                if name.lower() != "python":
+                    add(_normalized(name), _poetry(value))
+    if "setup.cfg" in paths:
+        for text in _setup_cfg(files):
+            if item := _requirement(text):
+                add(*item)
+    return {name: " | ".join(sorted(versions)) for name, versions in found.items()}
+
+
+def _pinned(version: str) -> bool:
+    """`==2.31.0` sí; `>=2`, `~=2.31`, `==2.*` o nada, no."""
+    for part in version.split(" | "):
+        text = part.strip()
+        if text.startswith("@"):
+            # Una URL: fija si apunta a un commit, trae su hash o es una carpeta local.
+            reference = text[1:].strip()
+            if not (
+                re.search(r"@[0-9a-f]{40}$", reference)
+                or re.search(r"#sha256=[0-9a-f]{64}$", reference)
+                or reference.startswith("file:")
+            ):
+                return False
+        elif not re.fullmatch(r"(===?\s*)?\d+(\.\d+)*([a-z0-9.+-]*)", text):
+            return False
+    return True
+
+
 PROFILE: Final = Profile(
     name=NAME,
     recognizes=lambda paths: any(manifest in paths for manifest in _MANIFESTS),
@@ -200,4 +289,11 @@ PROFILE: Final = Profile(
     proxy_environment={"UV_OFFLINE": "0"},
     # Sin `.git`, las herramientas que calculan la versión necesitan una.
     offline_environment={"SETUPTOOLS_SCM_PRETEND_VERSION": "0.0.0"},
+    assertion=re.compile(
+        r"^\s*(assert\b|self\.(assert\w*|fail)\s*\(|with\s+(pytest|self)\.(raises|warns|assert\w*)\b"
+        r"|pytest\.(raises|warns|fail)\b|\w+\.assert_\w+\s*\()"
+    ),
+    dependencies=_dependencies,
+    pinned=_pinned,
+    lockfiles=("uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"),
 )

@@ -1,5 +1,12 @@
 # Novedades
 
+## Sin publicar
+
+- **Controles de Fragua:** cada propuesta pasa por controles fijos, sin la IA. En `fragua run` se publican como checks en cada commit del PR, y en `fragua try` van al informe.
+  - `fragua/test-diff` avisa si el cambio modifica o borra comprobaciones de tests que ya existían.
+  - `fragua/dependencies` exige versiones exactas en las dependencias que se agregan o cambian, y que se actualice el lockfile si el repo lo usa. Lee `requirements*.txt`, `pyproject.toml` (también Poetry y grupos de dependencias), `setup.cfg` y los `package.json` del repo.
+  - Si un control falla, el Coder lo corrige antes de esperar la CI, dentro de `coder.max_pr_retries`. Si no puede, el issue queda en `needs-human-decision` con lo que marcó.
+
 ## 0.3.0
 
 Fragua ahora trabaja sola en GitHub: toma los issues que marcás, abre un PR en borrador y lo sigue hasta que la CI pasa, sin integrar nunca.
