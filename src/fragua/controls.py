@@ -6,6 +6,8 @@ Cada uno mira la propuesta (un árbol de la copia del repo) contra su base y da 
   que una persona tiene que mirar (`test-assertions-changed`), no una falla.
 - `fragua/dependencies`: si las dependencias que agrega o cambia piden una versión exacta y, si
   el repo usa lockfile, si también lo actualiza. Si no, falla.
+- `fragua/codegen`: si el código generado (`.fragua/codegen.yaml`) coincide con lo que produce su
+  fuente. Fragua lo regenera al terminar la propuesta; al retomar un PR, solo compara.
 - `fragua/coverage`: qué parte de las líneas de código cambiadas corren los tests. Falla bajo el
   mínimo configurado. Si el repo no tiene tests o no se pudo medir, no aplica, y lo dice.
 
@@ -22,6 +24,8 @@ from pathlib import Path
 from typing import Final
 
 from fragua import stacks
+from fragua.codegen import Codegen, Failed, Regenerated, Stale
+from fragua.coder.draft import Draft
 from fragua.connect import BareRepoFiles
 from fragua.coverage import Coverage, Measured, Unmeasured, changed_lines
 from fragua.errors import FraguaError
@@ -30,6 +34,7 @@ from fragua.gitio import git
 TEST_DIFF: Final = "fragua/test-diff"
 DEPENDENCIES: Final = "fragua/dependencies"
 COVERAGE: Final = "fragua/coverage"
+CODEGEN: Final = "fragua/codegen"
 MIN_COVERAGE: Final = 80
 """Por ciento de las líneas cambiadas que tienen que correr los tests, si no se configura otro."""
 _LISTED: Final = 20
@@ -192,18 +197,50 @@ def _ranges(lines: frozenset[int]) -> str:
     return f"{'línea' if len(numbers) == 1 else 'líneas'} {', '.join(parts)} sin cubrir"
 
 
+def codegen(source: Path, tree: str, result: Codegen | None) -> Finding:
+    """Si el código generado de la propuesta coincide con lo que produce su fuente."""
+    try:
+        spec = Draft(source, tree).codegen
+    except FraguaError as exc:
+        title = "No se puede leer qué código es generado"
+        return Finding(CODEGEN, Verdict.FAILED, title, (str(exc),))
+    if spec is None:
+        return Finding(CODEGEN, Verdict.NOT_APPLICABLE, "El repo no declara código generado")
+    command = f"`{spec.command}`"
+    match result:
+        case None:
+            return Finding(CODEGEN, Verdict.NOT_APPLICABLE, "No se comprobó el código generado")
+        case Regenerated(updated=()):
+            return Finding(CODEGEN, Verdict.PASSED, "El código generado coincide con su fuente")
+        case Regenerated(updated=updated):
+            files = _count(len(updated), "archivo", "archivos")
+            title = f"Fragua regeneró {files} con {command}"
+            return Finding(CODEGEN, Verdict.PASSED, title, _listed([f"`{p}`" for p in updated]))
+        case Stale(paths=paths):
+            files = _count(len(paths), "archivo", "archivos")
+            title = (
+                f"El código generado no coincide con su fuente ({files}): se regenera con {command}"
+            )
+            return Finding(CODEGEN, Verdict.FAILED, title, _listed([f"`{p}`" for p in paths]))
+        case Failed(reason=reason):
+            title = "No se pudo regenerar el código generado"
+            return Finding(CODEGEN, Verdict.FAILED, title, (reason,))
+
+
 def review(
     source: Path,
     base: str,
     tree: str,
     measured: Coverage | None = None,
     minimum: int = MIN_COVERAGE,
+    generated: Codegen | None = None,
 ) -> tuple[Finding, ...]:
     """Todos los controles sobre la propuesta `tree`, hecha sobre el árbol `base`."""
     return (
         test_diff(source, base, tree),
         dependencies(source, base, tree),
         coverage(source, base, tree, measured, minimum),
+        codegen(source, tree, generated),
     )
 
 

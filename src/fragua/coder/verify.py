@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from fragua import stacks
+from fragua.codegen import Codegen
 from fragua.coverage import Coverage
 from fragua.sandbox import CommandResult
 
@@ -23,6 +24,8 @@ class Verification:
     output: str
     coverage: Coverage | None = None
     """Qué líneas cambiadas corren los tests, si se midió."""
+    codegen: Codegen | None = None
+    """Si el código generado coincide con su fuente. `None` si el repo no declara."""
 
     @property
     def accepted(self) -> bool:

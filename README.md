@@ -39,7 +39,7 @@ Para actualizar, instalá la versión nueva con `--force`. Las novedades están 
 3. El agente lee el código, hace el cambio y lo prueba en el contenedor.
 4. Fragua verifica el resultado en otro contenedor limpio. Si falla, el agente corrige hasta 2 veces.
 5. Si el agente agregó o cambió tests, Fragua los corre sobre el código original: si pasan igual, avisa que no prueban el arreglo.
-6. Revisa el cambio con sus controles: si modifica comprobaciones de tests que ya existían y si las dependencias nuevas o cambiadas quedan fijadas. El resultado va en la sección "Controles" del informe.
+6. Revisa el cambio con sus controles: si modifica comprobaciones de tests que ya existían, si las dependencias nuevas o cambiadas quedan fijadas y, si el repo declara código generado, lo regenera y comprueba que coincida. El resultado va en la sección "Controles" del informe.
 
 Al final muestra el cambio, el resultado de los tests, los intentos y el costo, y guarda el informe y el diff. Para probarlo en tu carpeta de trabajo, usá el `git apply` que te indica.
 
@@ -171,8 +171,19 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
 - **En cada commit del PR, Fragua publica sus propios controles** como checks, que podés marcar como obligatorios en la protección de la rama:
   - **`fragua/test-diff`:** avisa si el cambio modifica o borra comprobaciones de tests que ya existían, por si se relajaron para que pasen. Queda neutro: no frena, pero conviene mirarlo.
   - **`fragua/dependencies`:** si el cambio agrega o cambia dependencias, cada una tiene que pedir una versión exacta y, si el repo usa lockfile, el lockfile también tiene que cambiar. Si no, falla y el Coder lo corrige antes de esperar la CI, con las mismas correcciones que la CI.
+  - **`fragua/codegen`:** si el repo declara código generado (ver abajo), comprueba que coincida con lo que produce su fuente. Si no coincide o el generador falla, el check falla y el Coder lo corrige.
   - **`fragua/coverage`:** qué parte de las líneas de código cambiadas corren los tests. Todavía no se mide en ningún lenguaje: por ahora queda en "no aplica" y lo dice. Cuando se mida, por debajo del 80 % (`controls.min_diff_coverage` en `global_policies.yaml`, o `min_diff_coverage` por repo en `repos.yaml`) va a fallar y el Coder va a agregar los tests que falten.
 - **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
+
+**Código generado.** Si el repo tiene archivos que salen de un comando (un cliente de una API, código a partir de un esquema), declaralos en `.fragua/codegen.yaml`:
+
+```yaml
+schema_version: 1
+command: make api          # corre en el contenedor, sin red, con las dependencias instaladas
+outputs: ["src/api/**"]    # los archivos que produce
+```
+
+El Coder no edita esos archivos: cambia su fuente. Al terminar, Fragua corre el comando en un contenedor limpio, suma a la propuesta los archivos generados que cambiaron y vuelve a correr los tests. Solo toma del contenedor los archivos declarados, hasta 1 MB cada uno.
 
 El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propuesta también queda guardada en `~/.fragua/proposals/`, como las de `try`.
 

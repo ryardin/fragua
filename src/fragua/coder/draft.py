@@ -6,6 +6,7 @@ propuesta contiene solo lo que pasó por `write` y `delete`.
 
 import re
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,12 @@ class CodegenFile(StrictModel):
     command: str
     outputs: tuple[str, ...]
     """Patrones de los archivos generados, como `src/api/**`."""
+
+    def generates(self, path: str) -> bool:
+        return any(
+            PurePosixPath(path).full_match(output) or fnmatchcase(path, output)
+            for output in self.outputs
+        )
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,31 @@ class Draft:
             else self.base
         )
         self._codegen = self._read_codegen()
+
+    @property
+    def codegen(self) -> CodegenFile | None:
+        """Lo que el repo declara como código generado, si declara algo."""
+        return self._codegen
+
+    def regenerate(self, files: Mapping[str, tuple[bytes, bool]]) -> tuple[str, ...]:
+        """Reemplaza el código generado por `files` (`ruta: (contenido, ejecutable)`).
+
+        Lo hace Fragua, no el Coder: con lo que produjo el generador del repo en un sandbox.
+        Devuelve los archivos que cambiaron.
+        """
+        generated = self._codegen
+        if generated is None:
+            return ()
+        before = self.tree
+        for path in self.paths():
+            if generated.generates(path) and path not in files:
+                self._update("-z", "--index-info", stdin=f"0 {'0' * 40}\t{path}\0".encode())
+        for path, (data, executable) in sorted(files.items()):
+            if not generated.generates(_clean(path)) or path.lower().startswith(_PROTECTED):
+                raise DraftError(f"`{path}` no está declarado como código generado")
+            self._store_bytes(path, data, "100755" if executable else "100644")
+        written, deleted = self.changes(before)
+        return tuple(sorted((*written, *deleted)))
 
     def _read_codegen(self) -> CodegenFile | None:
         if self._entry(CODEGEN) is None:
@@ -164,13 +196,10 @@ class Draft:
         if any(folded == item or folded.startswith(f"{item}/") for item in _PROTECTED):
             raise DraftError(f"`{path}` define la CI o la configuración de Fragua: no se modifica")
         generated = self._codegen
-        if generated and any(
-            PurePosixPath(path).full_match(output) or fnmatchcase(path, output)
-            for output in generated.outputs
-        ):
+        if generated and generated.generates(path):
             raise DraftError(
-                f"`{path}` es código generado: cambiá su fuente y aclará en el resumen que hay que "
-                f"regenerarlo con `{generated.command}`"
+                f"`{path}` es código generado: cambiá su fuente. Fragua lo regenera con "
+                f"`{generated.command}` cuando termines"
             )
 
     def _text(self, path: str, entry: _Entry) -> str:
@@ -186,7 +215,9 @@ class Draft:
         return text
 
     def _store(self, path: str, text: str, mode: str) -> None:
-        data = text.encode()
+        self._store_bytes(path, text.encode(), mode)
+
+    def _store_bytes(self, path: str, data: bytes, mode: str) -> None:
         if len(data) > _MAX_FILE:
             raise DraftError(f"`{path}` quedaría demasiado grande")
         sha = git_bytes(self.source, "hash-object", "-w", "--stdin", stdin=data).decode().strip()

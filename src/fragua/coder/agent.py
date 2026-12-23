@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
+from fragua.codegen import Codegen
 from fragua.coder.tools import Toolbox, tail
 from fragua.coder.verify import Verification, Verify
 from fragua.config.models import CoderPolicy
@@ -117,6 +118,8 @@ class Outcome:
     """Cómo quedó la copia al terminar, aunque no se haya aceptado."""
     coverage: Coverage | None = None
     """Qué líneas cambiadas corren los tests. `None` si no se midió."""
+    codegen: Codegen | None = None
+    """El código generado, regenerado por Fragua. `None` si el repo no declara."""
 
 
 def _overview(paths: Sequence[str]) -> tuple[str, Untrusted]:
