@@ -38,6 +38,8 @@ class Measured:
 @dataclass(frozen=True)
 class Unmeasured:
     reason: str
+    supported: bool = True
+    """False si el perfil del repo todavía no sabe medir: no es una falla de esta corrida."""
 
 
 type Coverage = Measured | Unmeasured
@@ -63,13 +65,21 @@ def changed_lines(source: Path, base: str, tree: str) -> dict[str, frozenset[int
     return found
 
 
+def unsupported(stack: str) -> Unmeasured | None:
+    """Si el perfil todavía no sabe medir: así no hace falta abrir un sandbox para saberlo."""
+    if stacks.profile(stack).coverage is not None:
+        return None
+    name = stacks.profile(stack).name
+    return Unmeasured(f"Todavía no se mide la cobertura en {name}", supported=False)
+
+
 def measure(
     sandbox: Sandbox, stack: str, test_command: str, timeout: float, paths: tuple[str, ...]
 ) -> Coverage:
     """Corre los tests midiendo y dice qué líneas de `paths` son código y cuáles no corrieron."""
     tool = stacks.profile(stack).coverage
     if tool is None:
-        return Unmeasured(f"todavía no se mide en {stacks.profile(stack).name}")
+        return unsupported(stack) or Unmeasured("no se pudo medir")
     prepared = sandbox.run(tool.prepare, _REPORT_TIMEOUT)
     if prepared.exit_code != 0:
         return Unmeasured("no se pudo preparar la medición")

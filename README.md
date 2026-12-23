@@ -39,7 +39,7 @@ Para actualizar, instalá la versión nueva con `--force`. Las novedades están 
 3. El agente lee el código, hace el cambio y lo prueba en el contenedor.
 4. Fragua verifica el resultado en otro contenedor limpio. Si falla, el agente corrige hasta 2 veces.
 5. Si el agente agregó o cambió tests, Fragua los corre sobre el código original: si pasan igual, avisa que no prueban el arreglo.
-6. Revisa el cambio con sus controles: si modifica comprobaciones de tests que ya existían, si las dependencias nuevas o cambiadas quedan fijadas y qué parte de las líneas de código cambiadas corren los tests. El resultado va en la sección "Controles" del informe.
+6. Revisa el cambio con sus controles: si modifica comprobaciones de tests que ya existían y si las dependencias nuevas o cambiadas quedan fijadas. El resultado va en la sección "Controles" del informe.
 
 Al final muestra el cambio, el resultado de los tests, los intentos y el costo, y guarda el informe y el diff. Para probarlo en tu carpeta de trabajo, usá el `git apply` que te indica.
 
@@ -171,7 +171,7 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
 - **En cada commit del PR, Fragua publica sus propios controles** como checks, que podés marcar como obligatorios en la protección de la rama:
   - **`fragua/test-diff`:** avisa si el cambio modifica o borra comprobaciones de tests que ya existían, por si se relajaron para que pasen. Queda neutro: no frena, pero conviene mirarlo.
   - **`fragua/dependencies`:** si el cambio agrega o cambia dependencias, cada una tiene que pedir una versión exacta y, si el repo usa lockfile, el lockfile también tiene que cambiar. Si no, falla y el Coder lo corrige antes de esperar la CI, con las mismas correcciones que la CI.
-  - **`fragua/coverage`:** corre los tests en otro contenedor limpio, midiendo qué líneas de código cambiadas ejecutan. Si son menos del 80 %, falla y el Coder agrega los tests que faltan, con las mismas correcciones. El mínimo se cambia en `controls.min_diff_coverage` de `global_policies.yaml`, o para un repo con `min_diff_coverage` en `repos.yaml`. Si el repo no tiene tests o no se pudo medir, queda en "no aplica" y dice por qué. Por ahora se mide en Python; en Node queda en "no aplica".
+  - **`fragua/coverage`:** qué parte de las líneas de código cambiadas corren los tests. Todavía no se mide en ningún lenguaje: por ahora queda en "no aplica" y lo dice. Cuando se mida, por debajo del 80 % (`controls.min_diff_coverage` en `global_policies.yaml`, o `min_diff_coverage` por repo en `repos.yaml`) va a fallar y el Coder va a agregar los tests que falten.
 - **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
 
 El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propuesta también queda guardada en `~/.fragua/proposals/`, como las de `try`.

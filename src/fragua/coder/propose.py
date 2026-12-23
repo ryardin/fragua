@@ -12,7 +12,7 @@ from fragua.coder.tools import Toolbox, Workbench
 from fragua.coder.verify import Verification, judge
 from fragua.config.models import ToolName
 from fragua.connect import BareRepoFiles
-from fragua.coverage import Coverage, Measured, changed_lines, measure
+from fragua.coverage import Coverage, Measured, changed_lines, measure, unsupported
 from fragua.errors import Cancelled, FraguaError
 from fragua.obs.trace import RunContext
 from fragua.sandbox import CommandResult, Limits, Sandbox, cannot_launch
@@ -118,6 +118,8 @@ def _coverage(
     lines = changed_lines(project.source, project.commit, tree)
     if not lines or not stacks.has_tests(BareRepoFiles(project.source, tree).paths()):
         return None
+    if pending := unsupported(project.stack):
+        return pending
     notify("Midiendo qué líneas cambiadas corren los tests…")
     with workspace(tree, 1) as clean:
         measured = measure(clean, project.stack, test_command, project.test_timeout, tuple(lines))

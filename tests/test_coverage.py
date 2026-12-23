@@ -18,17 +18,14 @@ from fragua.coverage import (
     changed_lines,
     measure,
     parse,
+    unsupported,
 )
 from fragua.home import Home
-from fragua.sandbox import CommandResult, open_sandbox
+from fragua.sandbox import CommandResult
 from tests.test_controls import trees
 from tests.test_work import connected_repo, fake_job
 
 APP = "def suma(a, b):\n    return a + b\n\n\ndef resta(a, b):\n    return a - b\n"
-TEST = (
-    "import unittest\nfrom app import suma\n\n\nclass T(unittest.TestCase):\n"
-    "    def test_suma(self):\n        self.assertEqual(suma(1, 2), 3)\n"
-)
 
 
 # Qué líneas cambian
@@ -103,18 +100,18 @@ def ok(output: str = "") -> CommandResult:
     return CommandResult(0, output, False)
 
 
-def test_the_tests_run_measuring_and_the_profile_reads_the_result() -> None:
+def test_the_tests_run_measuring_and_the_profile_reads_the_result(measurable: str) -> None:
     report = '{"app.py": {"statements": [1, 2], "missing": [2]}}'
     box = Box([ok(), CommandResult(1, "1 failed", False), ok(f"aviso\n{report}\n")])
-    measured = measure(box, "python", "python -m pytest", 60, ("app.py", "lib/x.py"))  # pyright: ignore[reportArgumentType]
+    measured = measure(box, measurable, "python -m pytest", 60, ("app.py", "lib/x.py"))  # pyright: ignore[reportArgumentType]
     # Aunque fallen tests que ya fallaban, lo que corrió se cuenta.
     assert measured == Measured({"app.py": FileLines(frozenset({1, 2}), frozenset({2}))})
-    (prepare, _), (tests, environment), (read, _) = box.log
-    assert "/tmp/fragua-coverage" in prepare  # noqa: S108 - dentro del sandbox
-    assert tests == "python -m pytest"
-    assert environment is not None
-    assert environment["COVERAGE_PROCESS_START"] == "/tmp/fragua-coverage.rc"  # noqa: S108
-    assert read.endswith("coverage_report.py app.py lib/x.py")
+    # El perfil dice cómo preparar, con qué variables correr los tests y cómo leer el resultado.
+    assert box.log == [
+        ("preparar-medicion", None),
+        ("python -m pytest", {"MEDIR": "1"}),
+        ("informe app.py lib/x.py", None),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -126,17 +123,26 @@ def test_the_tests_run_measuring_and_the_profile_reads_the_result() -> None:
         ([ok(), ok(), ok("")], "no se pudo leer el resultado"),
     ],
 )
-def test_when_measuring_fails_the_reason_is_kept(results: list[CommandResult], reason: str) -> None:
-    measured = measure(Box(results), "python", "pytest", 60, ("app.py",))  # pyright: ignore[reportArgumentType]
+def test_when_measuring_fails_the_reason_is_kept(
+    results: list[CommandResult], reason: str, measurable: str
+) -> None:
+    measured = measure(Box(results), measurable, "pytest", 60, ("app.py",))  # pyright: ignore[reportArgumentType]
     assert isinstance(measured, Unmeasured)
+    assert measured.supported
     assert measured.reason.startswith(reason)
 
 
-def test_a_language_without_a_way_to_measure_says_so() -> None:
+@pytest.mark.parametrize("stack", ["python", "node"])
+def test_no_profile_measures_yet_and_it_says_so(stack: str) -> None:
+    pending = Unmeasured(f"Todavía no se mide la cobertura en {stack}", supported=False)
+    assert unsupported(stack) == pending
     box = Box([])
-    measured = measure(box, "node", "npm test", 60, ("index.js",))  # pyright: ignore[reportArgumentType]
-    assert measured == Unmeasured("todavía no se mide en node")
+    assert measure(box, stack, "tests", 60, ("app.py",)) == pending  # pyright: ignore[reportArgumentType]
     assert box.log == []
+
+
+def test_a_profile_that_measures_is_supported(measurable: str) -> None:
+    assert unsupported(measurable) is None
 
 
 # Lo que decide el control
@@ -243,6 +249,13 @@ def test_what_could_not_be_measured_is_visible(
     assert found == Finding(COVERAGE, Verdict.NOT_APPLICABLE, f"No se pudo medir: {title}")
 
 
+def test_a_profile_that_cannot_measure_is_not_applicable(tmp_path: Path) -> None:
+    pending = Unmeasured("Todavía no se mide la cobertura en python", supported=False)
+    assert control(tmp_path, pending) == Finding(
+        COVERAGE, Verdict.NOT_APPLICABLE, "Todavía no se mide la cobertura en python"
+    )
+
+
 def test_review_includes_coverage_with_its_minimum(tmp_path: Path) -> None:
     before = {"app.py": "x = 0\n", "tests/test_app.py": "def test_a():\n    assert True\n"}
     repo, base, tree = trees(tmp_path, before, {"app.py": APP})
@@ -290,15 +303,3 @@ def test_a_repo_can_ask_for_its_own_minimum(home: Home) -> None:
     own = entry.model_copy(update={"min_diff_coverage": 95})
     changed = replace(config, repos=config.repos.model_copy(update={"repos": (own,)}))
     assert changed.min_diff_coverage(entry.name) == 95
-
-
-# Con Docker: la medición de verdad
-
-
-def test_coverage_is_measured_in_the_sandbox(image: str, tmp_path: Path) -> None:
-    repo, _, tree = trees(tmp_path, {}, {"app.py": APP, "test_app.py": TEST})
-    with open_sandbox(image) as sandbox:
-        sandbox.load(repo, tree)
-        measured = measure(sandbox, "python", "python -m unittest", 120, ("app.py", "falta.py"))
-    # `resta` no la llama ningún test.
-    assert measured == Measured({"app.py": lines({1, 2, 5, 6}, {6})})

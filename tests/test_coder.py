@@ -20,7 +20,7 @@ from fragua.coder.tools import MAX_OUTPUT, Toolbox, Workbench
 from fragua.coder.verify import Verification, failures, judge
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
 from fragua.config.models import CoderPolicy, ToolName
-from fragua.coverage import FileLines, Measured, Unmeasured
+from fragua.coverage import Unmeasured
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import git
 from fragua.llm.messages import (
@@ -601,8 +601,7 @@ def test_proposal_from_start_to_finish(scene: Scene, image: str, tmp_path: Path)
     assert isinstance(seen, ToolResults)
     assert "OK" in seen.results[0].output.text
     assert "a + b" in seen.results[0].output.text
-    assert len(notes) == 5
-    assert notes[-1] == "Midiendo qué líneas cambiadas corren los tests…"
+    assert len(notes) == 4
 
 
 CHECK = (
@@ -660,11 +659,8 @@ def test_new_tests_are_run_without_the_fix(
     )
     assert outcome.status is Status.SOLVED, outcome
     assert outcome.new_tests is expected
-    # Con tests, se mide qué líneas cambiadas corren: la de `suma` corre.
-    if files:
-        assert outcome.coverage == Measured({"app.py": FileLines(frozenset({1, 2}), frozenset())})
-    else:
-        assert outcome.coverage is None
+    # Con tests habría que medir, pero el perfil todavía no sabe: queda dicho.
+    assert outcome.coverage == (PENDING if files else None)
     (checked,) = [e for e in sink.events if e.event == "new_tests_checked"]
     assert checked.data["result"] == expected.value
     without = [e for e in sink.events if e.event == "repo_without_tests"]
@@ -862,12 +858,33 @@ class ChangesTheCode:
         return Outcome(Status.SOLVED, "Listo", draft.diff(), (), (attempt,), tree=draft.tree)
 
 
-def test_the_changed_lines_are_measured_in_another_clean_sandbox(
+PENDING = Unmeasured("Todavía no se mide la cobertura en python", supported=False)
+
+
+def test_a_profile_that_cannot_measure_opens_no_sandbox(
     run: RunContext, source: Path, sink: MemoryTraceSink, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spaces = Workspaces()
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
     project = Project("python", source, "HEAD", "r")
+    notes: list[str] = []
+    outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, notes.append)
+    assert outcome.coverage == PENDING
+    assert len(spaces.opened) == 2
+    assert "Midiendo qué líneas cambiadas corren los tests…" not in notes
+    assert not [e for e in sink.events if e.event == "coverage_measured"]
+
+
+def test_the_changed_lines_are_measured_in_another_clean_sandbox(
+    run: RunContext,
+    source: Path,
+    sink: MemoryTraceSink,
+    monkeypatch: pytest.MonkeyPatch,
+    measurable: str,
+) -> None:
+    spaces = Workspaces()
+    monkeypatch.setattr(propose_module, "open_workspace", spaces)
+    project = Project(measurable, source, "HEAD", "r")
     notes: list[str] = []
     outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, notes.append)
     assert outcome.status is Status.SOLVED
@@ -881,11 +898,11 @@ def test_the_changed_lines_are_measured_in_another_clean_sandbox(
 
 
 def test_ctrl_c_while_measuring_keeps_the_proposal(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
 ) -> None:
     spaces = Workspaces(stop_on=3)
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
-    project = Project("python", source, "HEAD", "r")
+    project = Project(measurable, source, "HEAD", "r")
     outcome = propose(run, cast(Coder, ChangesTheCode()), project, TASK, ALL, lambda _: None)
     assert outcome.status is Status.INTERRUPTED
     assert isinstance(outcome.error, Cancelled)
@@ -893,7 +910,7 @@ def test_ctrl_c_while_measuring_keeps_the_proposal(
 
 
 def test_an_accepted_proposal_on_the_base_is_also_measured(
-    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch
+    run: RunContext, source: Path, monkeypatch: pytest.MonkeyPatch, measurable: str
 ) -> None:
     draft = Draft(source, "HEAD")
     draft.replace("app.py", "a - b", "a + b")
@@ -902,7 +919,7 @@ def test_an_accepted_proposal_on_the_base_is_also_measured(
     monkeypatch.setattr(propose_module, "open_workspace", spaces)
     notes: list[str] = []
     verification = check(
-        run, Project("python", source, "HEAD", "r"), "pytest", draft.tree, notes.append
+        run, Project(measurable, source, "HEAD", "r"), "pytest", draft.tree, notes.append
     )
     assert verification.accepted
     assert verification.coverage == Unmeasured("no se pudo leer el resultado de la medición")

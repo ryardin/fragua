@@ -23,7 +23,7 @@ from typing import Final
 
 from fragua import stacks
 from fragua.connect import BareRepoFiles
-from fragua.coverage import Coverage, Measured, changed_lines
+from fragua.coverage import Coverage, Measured, Unmeasured, changed_lines
 from fragua.errors import FraguaError
 from fragua.gitio import git
 
@@ -146,6 +146,8 @@ def coverage(
         return Finding(COVERAGE, Verdict.NOT_APPLICABLE, "El repo no tiene tests")
     if not isinstance(measured, Measured):
         reason = measured.reason if measured else "no se midió"
+        if isinstance(measured, Unmeasured) and not measured.supported:
+            return Finding(COVERAGE, Verdict.NOT_APPLICABLE, reason)
         return Finding(COVERAGE, Verdict.NOT_APPLICABLE, f"No se pudo medir: {reason}")
     total, covered, missing = 0, 0, list[str]()
     for path, lines in sorted(changed.items()):
