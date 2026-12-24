@@ -115,11 +115,13 @@ class GuardedIssue:
             lambda: self.writer.move(self.repo, self.number, current, target),
         )
 
-    def comment(self, body: str) -> None:
+    def comment(self, body: str, on: int | None = None) -> None:
+        """En el issue, o en otro número del repo como su PR."""
+        number = self.number if on is None else on
         self._write(
             EffectKind.COMMENT,
-            f"comentario en #{self.number}",
-            lambda: self.writer.comment(self.repo, self.number, body),
+            f"comentario en #{number}",
+            lambda: self.writer.comment(self.repo, number, body),
             body,
         )
 

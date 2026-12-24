@@ -507,6 +507,7 @@ def run_forever(
                     pinned.config.policies.checkpoints.max_base_commits,
                     _controls(config_repo),
                     _inspector(client, tokens, config_repo, switch, state_dir, instance_id),
+                    lambda job: _issue_cost(ledger, job.repo.name, job.issue.number),
                 ),
                 new_run,
                 utc_now,
@@ -590,6 +591,12 @@ def _tidy(tidy: Tidy, repos: list[RepoEntry]) -> None:
 
 def _ci_wait(checks: CheckClient, every: int, minutes: int) -> CiWait:
     return CiWait(checks.checks, every=every, timeout=minutes * 60)
+
+
+def _issue_cost(ledger: JsonlBudgetLedger, repo: str, number: int) -> Decimal:
+    """Lo gastado en un issue, en todas las corridas y todas las instancias."""
+    entries = ledger.entries()
+    return sum((e.cost_usd for e in entries if e.repo == repo and e.issue == number), Decimal(0))
 
 
 def _solver(

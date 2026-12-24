@@ -26,6 +26,7 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Literal
@@ -40,6 +41,8 @@ from fragua.coder.agent import Status as Result
 from fragua.coder.tools import tail
 from fragua.coder.verify import Verification
 from fragua.controls import CONCLUSIONS, Finding, changed_paths, describe, evidence, failed, review
+from fragua.decision import FileStat, Package
+from fragua.decision import render as package
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import GitError, git, git_bytes
 from fragua.policy import (
@@ -191,7 +194,10 @@ BLOCKS: Final = "el Reviewer bloquea el PR"
 FIX_REVIEW: Final = "Corregir lo que bloqueó el Reviewer (#{number})"
 REVIEWED: Final = "El Reviewer no encontró bloqueos."
 REVIEWED_RISKS: Final = "El Reviewer no encontró bloqueos; marcó {risks}: miralos en su revisión."
-LEVEL: Final = "{title} (detalle en el check `fragua/risk-level`)."
+LEVEL: Final = (
+    "{title}. El paquete para decidir está en el PR #{number} "
+    "(y cada motivo, en el check `fragua/risk-level`)."
+)
 NOT_REVIEWED: Final = (
     "No hubo revisión del Reviewer: no pudo terminar. El motivo quedó donde corre Fragua."
 )
@@ -302,6 +308,21 @@ def _exists(source: Path, name: str) -> bool:
 
 def tree_of(source: Path, commit: str) -> str:
     return git(source, "rev-parse", f"{commit}^{{tree}}").strip()
+
+
+def stats(source: Path, base: str, tree: str) -> tuple[FileStat, ...]:
+    """Líneas agregadas y quitadas en cada archivo; los binarios, sin cuenta."""
+    raw = git(source, "diff-tree", "-r", "-z", "--no-renames", "--numstat", base, tree)
+    found: list[FileStat] = []
+    for entry in raw.split("\0"):
+        if not entry:
+            continue
+        added, removed, path = entry.split("\t", 2)
+        if added == "-":
+            found.append(FileStat(path, None, None))
+        else:
+            found.append(FileStat(path, int(added), int(removed)))
+    return tuple(found)
 
 
 def patch(source: Path, base: str, tree: str) -> str:
@@ -459,6 +480,8 @@ class Coding:
     """Los controles de Fragua sobre una propuesta (árbol) hecha sobre otro árbol."""
     reviewer: Callable[[Job, Path, str, str, str], Review] | None = None
     """El Reviewer: recibe la copia, el commit base, el diff y lo que dijeron controles y CI."""
+    spent: Callable[[Job], Decimal | None] = lambda job: None
+    """Lo gastado en el issue, para el paquete de decisión."""
 
     def work(self, job: Job) -> None:
         self._start(job, None)
@@ -650,6 +673,7 @@ class Coding:
             if not self._correct(job, state, retry, f"Falló {_names(ci)}.", ci):
                 return
         note = CI_FLAKY if flaky else CI_NONE if ci.result is CiResult.NONE else CI_PASSED
+        outcome = note
         record: dict[str, JsonValue] = {**state.record(ci), "flaky": flaky}
         match reviewed:
             case Review():
@@ -663,7 +687,8 @@ class Coding:
             case None:
                 pass
         level = self._classify(job, state, ci, reviewed)
-        note += " " + LEVEL.format(title=level.title)
+        self._decide(job, state, level, outcome, reviewed)
+        note += " " + LEVEL.format(title=level.title, number=state.number)
         record["risk"] = {
             "level": level.level.value,
             "blocked": level.blocked,
@@ -724,6 +749,29 @@ class Coding:
             for_github(printable(describe(item))),
         )
         return result
+
+    def _decide(
+        self,
+        job: Job,
+        state: _Pull,
+        level: Classification,
+        ci: str,
+        reviewed: Review | str | None,
+    ) -> None:
+        """El paquete de decisión, como comentario del PR."""
+        files: tuple[FileStat, ...] = ()
+        if state.source is not None:
+            files = stats(state.source, tree_of(state.source, state.base), state.tree)
+        try:
+            cost = self.spent(job)
+        except FraguaError as exc:
+            self.notify(f"No pude sumar lo gastado en el issue: {exc}")
+            cost = None
+        found = Package(
+            job.issue.number, state.title, level, files, state.findings, ci, reviewed, cost
+        )
+        body = package(found, lambda text: quiet_mentions(printable(text)))
+        job.issue.comment(for_github(body), on=state.number)
 
     def _keep(self, job: Job, state: _Pull) -> None:
         job.issue.keep(state.saved().model_dump(mode="json"))
