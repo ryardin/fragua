@@ -160,6 +160,15 @@ BASE_MOVING: Final = (
     "La rama {branch} cambió varias veces mientras Fragua integraba el PR #{number}. "
     "Lo vuelve a intentar en la próxima vuelta."
 )
+QUEUED: Final = (
+    "Fragua puso el PR #{number}, aprobado por {user}, en la merge queue. "
+    "GitHub lo integra cuando pase la verificación con lo que entra antes."
+)
+INTEGRATED_QUEUE: Final = "GitHub integró el PR #{number} desde la merge queue."
+LEFT_QUEUE: Final = "El PR #{number} salió de la merge queue: {reason}."
+LEFT_QUEUE_NO_RETRIES: Final = (
+    " No quedan correcciones (`coder.max_pr_retries`). Lo deja para que decida una persona."
+)
 _MERGE_TRIES: Final = 3
 CI_PASSED: Final = "La CI del repo pasó."
 CI_FLAKY: Final = (
@@ -553,12 +562,22 @@ class Coding:
         data: dict[str, JsonValue] = dict(current.data) if current is not None else {}
         try:
             details = issue.pull_details(state.number)
-            reviews = issue.reviews(state.number) if details.state is PullState.OPEN else []
+            opened = details.state is PullState.OPEN
+            reviews = issue.reviews(state.number) if opened else []
+            queue = issue.queue(state.number) if opened else None
         except FraguaError as exc:
             # Solo leía: el issue sigue esperando y se mira de nuevo en la próxima vuelta.
             self.notify(f"{where}: no pude leer el PR #{state.number}: {exc}")
             return
         match details.state:
+            case PullState.MERGED if data.get("queued"):
+                issue.comment(INTEGRATED_QUEUE.format(number=state.number))
+                issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.DONE)
+                issue.save(Status.DONE, {**data, "reason": "merged"})
+                issue.forget()
+                self._delete_branch(job, state)
+                self.notify(f"{where}: GitHub integró el PR #{state.number} desde la cola.")
+                return
             case PullState.MERGED:
                 issue.comment(MERGED_OUTSIDE.format(number=state.number))
                 issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.DONE)
@@ -573,6 +592,14 @@ class Coding:
                 return
             case PullState.OPEN:
                 pass
+        if data.get("queued") and queue is not None:
+            if queue.queued:
+                return
+            if not self._left_queue(job, state, data, queue.removed or "sin motivo"):
+                return
+            # Ya no está en la cola: se guarda enseguida, para no contar la salida dos veces.
+            data = {key: value for key, value in data.items() if key != "queued"}
+            issue.save(Status.NEEDS_HUMAN_APPROVAL, data)
         found = approval(reviews, job.repo.allows)
         if found is None or data.get("approval_seen") == found.review:
             return
@@ -590,23 +617,32 @@ class Coding:
                 issue.save(Status.NEEDS_HUMAN_APPROVAL, {**data, "approval_seen": found.review})
                 self.notify(f"{where}: la aprobación era para otro código; espera otra.")
                 return
-            # Solo con la rama al día: si la base avanzó mientras tanto, se actualiza de nuevo.
-            if self.latest(job)[1] != state.base:
-                continue
-            issue.ready(state.number)
-            title = f"{state.title} (#{issue.number})"
-            merged = issue.merge(state.number, state.commit, title)
+            if queue is not None and queue.enabled:
+                # La cola verifica el PR junto con lo que entra antes que él.
+                issue.ready(state.number)
+                merged = issue.enqueue(state.number, state.commit)
+            else:
+                # Solo con la rama al día: si la base avanzó mientras tanto, se actualiza de nuevo.
+                if self.latest(job)[1] != state.base:
+                    continue
+                issue.ready(state.number)
+                title = f"{state.title} (#{issue.number})"
+                merged = issue.merge(state.number, state.commit, title)
             match merged.result:
+                case Merge.QUEUED:
+                    issue.comment(QUEUED.format(number=state.number, user=found.user))
+                    issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
+                    queued = {"queued": state.commit, "approved_by": found.user}
+                    issue.save(Status.NEEDS_HUMAN_APPROVAL, {**data, **queued})
+                    self.notify(f"{where}: el PR #{state.number} quedó en la merge queue.")
+                    return
                 case Merge.MERGED:
                     issue.comment(INTEGRATED.format(number=state.number, user=found.user))
                     issue.move(Status.IN_PROGRESS, Status.DONE)
                     record = {**data, "reason": "merged", "approved_by": found.user}
                     issue.save(Status.DONE, {**record, "commit": state.commit})
                     issue.forget()
-                    try:
-                        issue.delete_branch(state.branch)
-                    except FraguaError as exc:
-                        self.notify(f"No pude borrar la rama {state.branch}: {exc}")
+                    self._delete_branch(job, state)
                     self.notify(f"{where}: integré el PR #{state.number}.")
                     return
                 case Merge.MOVED:
@@ -627,6 +663,28 @@ class Coding:
         issue.comment(BASE_MOVING.format(branch=state.base_branch, number=state.number))
         issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
         issue.save(Status.NEEDS_HUMAN_APPROVAL, data)
+
+    def _left_queue(self, job: Job, state: _Pull, data: dict[str, JsonValue], reason: str) -> bool:
+        """El PR salió de la merge queue: cuenta como una corrección. False si no quedan."""
+        issue = job.issue
+        text = LEFT_QUEUE.format(number=state.number, reason=printable(reason))
+        if state.retries >= self.max_retries:
+            issue.comment(for_github(text + LEFT_QUEUE_NO_RETRIES))
+            issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.IN_PROGRESS)
+            self._to_person(job, {**data, "reason": "left_queue"}, "salió de la merge queue")
+            return False
+        state.retries += 1
+        state.history.append(f"{state.retries}. {text}")
+        job.issue.run.emit("pr_retry", {"retry": state.retries, "previous": "queue"})
+        issue.comment(for_github(text))
+        self._keep(job, state)
+        return True
+
+    def _delete_branch(self, job: Job, state: _Pull) -> None:
+        try:
+            job.issue.delete_branch(state.branch)
+        except FraguaError as exc:
+            self.notify(f"No pude borrar la rama {state.branch}: {exc}")
 
     def _update(self, job: Job, state: _Pull) -> Path | None:
         """El PR sobre la base actual, verificado y con la CI en verde. Devuelve la copia del repo.

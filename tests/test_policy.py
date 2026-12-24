@@ -253,6 +253,9 @@ _WORSE = st.one_of(
 )
 
 
+_RANK = {Verdict.PASSED: 0, Verdict.NOT_APPLICABLE: 0, Verdict.RISK: 1, Verdict.FAILED: 2}
+
+
 def worse(evidence: Evidence, change: tuple[str, object]) -> Evidence:
     kind, value = change
     match kind:
@@ -260,7 +263,10 @@ def worse(evidence: Evidence, change: tuple[str, object]) -> Evidence:
             return replace(evidence, files=(*evidence.files, str(value)))
         case "control":
             assert isinstance(value, Finding)
-            # Un control que empeora reemplaza su resultado anterior.
+            # Un control solo empeora hacia `falló`: pasar de `falló` a `riesgo` sería mejorar.
+            before = [item for item in evidence.controls if item.name == value.name]
+            if any(_RANK[item.verdict] >= _RANK[value.verdict] for item in before):
+                return evidence
             kept = tuple(item for item in evidence.controls if item.name != value.name)
             return replace(evidence, controls=(*kept, value))
         case "remark":
@@ -323,3 +329,10 @@ def test_sensitive_paths_come_from_the_base_not_from_the_proposal(
         "signals": [],
     }
     assert setup.writer.checks[-1] == ("c0ffee", RISK_LEVEL, "neutral")
+
+
+def test_a_failed_control_does_not_get_worse_by_becoming_a_risk() -> None:
+    failed = Evidence((), (Finding(TEST_DIFF, Verdict.FAILED, "x"),), CiResult.PASSED, None)
+    risk = ("control", Finding(TEST_DIFF, Verdict.RISK, "x"))
+    assert worse(failed, risk) == failed
+    assert classify(worse(failed, risk)).blocked

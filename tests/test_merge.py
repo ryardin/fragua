@@ -10,7 +10,15 @@ import pytest
 
 from fragua.app.checks import Check, CheckState, CiResult, CiRun
 from fragua.app.issues import Marking
-from fragua.app.pulls import Merge, Merged, PullClient, PullDetails, PullReview, PullState
+from fragua.app.pulls import (
+    Merge,
+    Merged,
+    PullClient,
+    PullDetails,
+    PullReview,
+    PullState,
+    Queue,
+)
 from fragua.app.tokens import TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_tree
@@ -27,10 +35,15 @@ from fragua.work import (
     CI_FAILED,
     CLOSED_WAITING,
     INTEGRATED,
+    INTEGRATED_QUEUE,
+    LEFT_QUEUE,
+    LEFT_QUEUE_NO_RETRIES,
     MERGED_OUTSIDE,
     OPENED,
+    QUEUED,
     STALE_APPROVAL,
     Coding,
+    Saved,
 )
 from tests.conftest import commit_all, init_repo
 from tests.fakes import FakeClock, MemoryTraceSink
@@ -679,3 +692,252 @@ def test_the_approved_commit_is_fetched_from_github(
     assert git(source, "cat-file", "-t", approved).strip() == "commit"
     with pytest.raises(FraguaError, match="no se pudieron traer los commits del PR"):
         fetch(job, source, ("0" * 40,))
+
+
+# --- Con merge queue
+
+
+def queued_waiting(setup: Setup, history: History, retries: int = 0) -> None:
+    """El PR #12 ya está en la merge queue, puesto por Fragua."""
+    crashed(setup.state, setup.clock, "needs-human-approval", pull_checkpoint(history, retries))
+    setup.clock.advance(LEASE_TTL)
+    lease = setup.state.acquire(KEY, "vieja", LEASE_TTL, setup.clock.now)
+    assert lease is not None
+    data = {"pull": 12, "queued": "pr1", "approved_by": "ana"}
+    setup.state.save(lease, "needs-human-approval", data, 1, setup.clock.now)
+    setup.state.release(lease)
+    setup.writer.head = "pr1"
+
+
+@pytest.mark.scenario("MRG-001-S1")
+def test_with_a_merge_queue_the_pr_goes_into_it(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False)
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    assert setup.writer.queued == ["pr1"]
+    assert not any(call.startswith("integrar") for call in setup.writer.calls)
+    assert setup.writer.calls[-2:] == [
+        f"comentario: {QUEUED.format(number=12, user='ana')}",
+        "in-progress->needs-human-approval",
+    ]
+    assert not setup.writer.drafts
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert (item.state, item.data["queued"], item.data["approved_by"]) == (
+        "needs-human-approval",
+        "pr1",
+        "ana",
+    )
+    # Sigue el checkpoint: hace falta si sale de la cola.
+    assert setup.state.checkpoint(KEY) is not None
+
+
+def test_with_a_queue_it_does_not_wait_for_the_base_to_stop(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False)
+    heads = iter([history.base, history.ahead])
+
+    def latest(job: Job) -> tuple[Path, str]:
+        return history.repo, next(heads)
+
+    worker = replace(Bench(history, history.base).coding(setup.messages), latest=latest)
+    integrate(setup, tmp_path, worker)
+    assert setup.writer.queued == ["pr1"]
+
+
+def test_while_in_the_queue_nothing_happens(setup: Setup, tmp_path: Path, history: History) -> None:
+    queued_waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=True)
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    assert setup.writer.queued == []
+    assert not any("->" in call for call in setup.writer.calls)
+
+
+def test_merged_from_the_queue_is_done_by_fragua(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    queued_waiting(setup, history)
+    setup.writer.pull = PullState.MERGED
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    assert setup.writer.calls[-3:] == [
+        f"comentario: {INTEGRATED_QUEUE.format(number=12)}",
+        "needs-human-approval->done",
+        f"borrar {BRANCH}",
+    ]
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert (item.state, item.data["reason"], item.data["approved_by"]) == ("done", "merged", "ana")
+    assert setup.state.checkpoint(KEY) is None
+
+
+@pytest.mark.scenario("MRG-002-S1")
+def test_leaving_the_queue_costs_a_retry_and_tries_again(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    queued_waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False, removed="falló la CI del grupo")
+    bench = Bench(history, history.base)
+    integrate(setup, tmp_path, bench.coding(setup.messages))
+    left = LEFT_QUEUE.format(number=12, reason="falló la CI del grupo")
+    assert f"comentario: {left}" in setup.writer.calls
+    found = setup.state.checkpoint(KEY)
+    assert found is not None
+    kept = Saved.model_validate(found.data)
+    assert (kept.retries, kept.history) == (1, [f"1. {left}"])
+    # Se verificó de nuevo y, con la misma aprobación, volvió a la cola.
+    assert setup.writer.queued == ["pr1"]
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert (item.state, item.data["queued"]) == ("needs-human-approval", "pr1")
+
+
+def test_leaving_the_queue_without_retries_goes_to_a_person(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    queued_waiting(setup, history, retries=2)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False, removed="conflicto")
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    left = LEFT_QUEUE.format(number=12, reason="conflicto") + LEFT_QUEUE_NO_RETRIES
+    assert setup.writer.calls[-3:] == [
+        f"comentario: {left}",
+        "needs-human-approval->in-progress",
+        "in-progress->needs-human-decision",
+    ]
+    assert setup.writer.queued == []
+
+
+def test_leaving_the_queue_without_approval_waits_for_one(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    queued_waiting(setup, history)
+    setup.writer.lane = Queue(enabled=True, queued=False, removed="lo sacó una persona")
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    assert setup.writer.queued == []
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert item.state == "needs-human-approval"
+    # Ya no está en la cola: la próxima novedad es una aprobación.
+    assert "queued" not in item.data
+
+
+def test_github_refusing_the_queue_goes_to_a_person(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False)
+    setup.writer.merges = [Merged(Merge.REFUSED, "Resource not accessible by integration")]
+    integrate(setup, tmp_path, Bench(history, history.base).coding(setup.messages))
+    assert setup.writer.calls[-2:] == [
+        "comentario: GitHub no dejó integrar el PR #12: Resource not accessible by "
+        "integration. Lo deja para que decida una persona.",
+        "in-progress->needs-human-decision",
+    ]
+
+
+def test_news_in_the_queue_is_leaving_it() -> None:
+    open_pull = PullDetails(PullState.OPEN, "pr1", draft=False)
+    inside = Queue(enabled=True, queued=True)
+    assert not has_news(open_pull, [], allowed, None, inside)
+    assert has_news(open_pull, [], allowed, None, replace(inside, queued=False))
+    assert has_news(replace(open_pull, state=PullState.MERGED), [], allowed, None, inside)
+
+
+def queue_json(enabled: bool, queued: bool, reasons: list[str | None]) -> dict[str, object]:
+    nodes = [{"reason": reason} for reason in reasons]
+    pull = {"isMergeQueueEnabled": enabled, "isInMergeQueue": queued}
+    timeline = {"timelineItems": {"nodes": nodes}}
+    return {"data": {"repository": {"pullRequest": {**pull, **timeline}}}}
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (queue_json(False, False, []), Queue(enabled=False, queued=False)),
+        (queue_json(True, True, []), Queue(enabled=True, queued=True)),
+        (queue_json(True, False, ["CI"]), Queue(enabled=True, queued=False, removed="CI")),
+        (queue_json(True, False, [None]), Queue(True, False, "sin motivo")),
+    ],
+)
+def test_reading_the_queue(reply: dict[str, object], expected: Queue) -> None:
+    api = FakeApi()
+    api.on("POST", "/graphql", httpx.Response(200, json=reply))
+    assert PullClient(api.client(), lambda repo: TOKEN).queue(REPO, 12) == expected
+    sent = json.loads(api.seen[-1].content)
+    assert sent["variables"] == {"owner": "org", "name": "tienda", "number": 12}
+    assert "REMOVED_FROM_MERGE_QUEUE_EVENT" in sent["query"]
+
+
+def test_queue_errors_are_errors() -> None:
+    api = FakeApi()
+    api.on("POST", "/graphql", httpx.Response(200, json={"errors": [{"message": "no"}]}))
+    with pytest.raises(FraguaError, match="leer la merge queue del PR #12"):
+        PullClient(api.client(), lambda repo: TOKEN).queue(REPO, 12)
+
+
+def test_enqueue_asks_for_the_verified_head() -> None:
+    api = FakeApi()
+    api.on("GET", f"{PULLS}/12", httpx.Response(200, json=pull_json(draft=False)))
+    api.on("POST", "/graphql", httpx.Response(200, json={"data": {}}))
+    found = PullClient(api.client(), lambda repo: TOKEN).enqueue(REPO, 12, "c0ffee")
+    assert found == Merged(Merge.QUEUED)
+    sent = json.loads(api.seen[-1].content)
+    assert sent["variables"] == {"id": "PR_1", "head": "c0ffee"}
+    assert "enqueuePullRequest" in sent["query"]
+    assert "expectedHeadOid" in sent["query"]
+
+
+@pytest.mark.parametrize(
+    ("errors", "message"),
+    [
+        (
+            [{"message": "Resource not accessible by integration"}],
+            "Resource not accessible by integration",
+        ),
+        ([{"message": ""}], "error sin detalle"),
+    ],
+)
+def test_enqueue_refused(errors: list[dict[str, str]], message: str) -> None:
+    api = FakeApi()
+    api.on("GET", f"{PULLS}/12", httpx.Response(200, json=pull_json(draft=False)))
+    api.on("POST", "/graphql", httpx.Response(200, json={"errors": errors}))
+    found = PullClient(api.client(), lambda repo: TOKEN).enqueue(REPO, 12, "c0ffee")
+    assert found == Merged(Merge.REFUSED, message)
+
+
+def test_news_reads_the_queue_only_when_queued() -> None:
+    api = FakeApi()
+    api.on("GET", f"{PULLS}/12", httpx.Response(200, json=pull_json(draft=False)))
+    api.on("GET", f"{PULLS}/12/reviews", httpx.Response(200, json=[]))
+    api.on("POST", "/graphql", httpx.Response(200, json=queue_json(True, True, [])))
+    pulls = PullClient(api.client(), lambda repo: TOKEN)
+    news = cli._news  # pyright: ignore[reportPrivateUsage]
+    assert not news(pulls, item_with({"pull": 12}), entry())
+    assert all(request.url.path != "/graphql" for request in api.seen)
+    assert not news(pulls, item_with({"pull": 12, "queued": "c0ffee"}), entry())
+    api.on("POST", "/graphql", httpx.Response(200, json=queue_json(True, False, ["CI"])))
+    assert news(pulls, item_with({"pull": 12, "queued": "c0ffee"}), entry())
+
+
+def test_the_queue_gets_the_verified_commit_not_the_approved_one(
+    setup: Setup, tmp_path: Path, history: History
+) -> None:
+    waiting(setup, history)
+    setup.writer.approvals = numbered(review("ana", "APPROVED"))
+    setup.writer.lane = Queue(enabled=True, queued=False)
+    # La base avanzó: Fragua sube un commit nuevo con el mismo diff propio.
+    worker = replace(Bench(history, history.ahead).coding(setup.messages), same=alike)
+    integrate(setup, tmp_path, worker)
+    assert setup.writer.queued == ["c0ffee"]
+    item = setup.state.item(KEY)
+    assert item is not None
+    assert item.data["queued"] == "c0ffee"
