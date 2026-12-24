@@ -41,6 +41,7 @@ from fragua.work import (
     CI_TIMEOUT,
     DATA_CHANGE,
     FIX,
+    LEVEL,
     NO_BUDGET,
     NO_BUDGET_START,
     NOT_FIXED,
@@ -84,6 +85,9 @@ def setup(tmp_path: Path) -> Setup:
 
 
 # Nombres y textos
+
+
+HUMAN = LEVEL.format(title="Nivel 2: necesita la aprobación de una persona")
 
 
 def test_branch_names_are_readable_and_safe() -> None:
@@ -242,7 +246,7 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         "ready-for-dev->in-progress",
         "commit en agent/7-sumar-el-descuento: Sumar el descuento (#7)",
         "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
-        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}",
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {HUMAN} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
     assert {change.path for change in setup.writer.pushed[0]} == {
@@ -265,9 +269,16 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         "ci": "pasó",
         "flaky": False,
         "retries": 0,
+        "risk": {
+            "level": 2,
+            "blocked": False,
+            "gates": ["not-ready", "coverage-unmeasured", "not-reviewed"],
+            "signals": [],
+        },
     }
     kinds = [e.data["kind"] for e in setup.sink.events if e.event == "effect_executed"]
-    assert kinds == ["label", "label", "push", "pull_request", "comment", "label"]
+    assert kinds == ["label", "label", "push", "pull_request", "check", "comment", "label"]
+    assert setup.writer.checks == [("c0ffee", "fragua/risk-level", "neutral")]
     assert "Abrí el PR https://github.com/org/tienda/pull/12" in setup.messages[-2]
 
 
@@ -721,7 +732,7 @@ def test_a_check_that_fails_once_is_run_again_without_changes(setup: Setup, tmp_
         "commit en agent/7-sumar-el-descuento: Sumar el descuento (#7)",
         "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
         f"commit en agent/7-sumar-el-descuento: {RERUN}",
-        f"comentario: {OPENED.format(number=12)} {CI_FLAKY} {REVIEW}",
+        f"comentario: {OPENED.format(number=12)} {CI_FLAKY} {HUMAN} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
     assert setup.writer.pushed[1] == ()
@@ -763,7 +774,7 @@ def test_a_failing_ci_is_corrected_by_the_coder_with_its_log(setup: Setup, tmp_p
         f"commit en agent/7-sumar-el-descuento: {RERUN}",
         f"commit en agent/7-sumar-el-descuento: {FIX.format(number=7)}",
         "PR agent/7-sumar-el-descuento -> main: Sumar el descuento",
-        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}\n\nCorrecciones:\n"
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {HUMAN} {REVIEW}\n\nCorrecciones:\n"
         "1. Falló lint. El Coder lo corrigió: Faltaba el caso de @\u200bbeto",
         "in-progress->needs-human-approval",
     ]
@@ -907,7 +918,7 @@ def test_ci_that_never_finishes_goes_to_a_person(setup: Setup, tmp_path: Path) -
 def test_without_ci_the_pr_still_goes_to_review(setup: Setup, tmp_path: Path) -> None:
     solved(setup, tmp_path, CiRun(CiResult.NONE, ()))
     assert setup.writer.calls[-2:] == [
-        f"comentario: {OPENED.format(number=12)} {CI_NONE} {REVIEW}",
+        f"comentario: {OPENED.format(number=12)} {CI_NONE} {HUMAN} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
 
@@ -1065,6 +1076,7 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
 
     monkeypatch.setattr(cli, "_inspector", inspector)
     api.on("POST", f"{PULLS}/12/reviews", httpx.Response(200, json={}))
+    api.on("POST", "/repos/org/tienda/check-runs", httpx.Response(201, json={"id": 1}))
     result = CliRunner().invoke(cli.app, ["run", "--once"])
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "Modelo: anthropic/modelo. Reviewer: anthropic/modelo" in result.output
@@ -1082,3 +1094,12 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     )
     assert TOKEN not in result.output
     assert "La CI del repo pasó" in result.output
+    check = json.loads(
+        next(r for r in api.seen if r.url.path == "/repos/org/tienda/check-runs").content
+    )
+    assert (check["name"], check["head_sha"], check["conclusion"]) == (
+        "fragua/risk-level",
+        "commit1",
+        "neutral",
+    )
+    assert "Regla: El repo todavía no cumple" in check["output"]["summary"]
