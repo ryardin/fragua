@@ -1,0 +1,13 @@
+diff --git a/pedidos.py b/pedidos.py
+index dab5d42..cbbeca3 100644
+--- a/pedidos.py
++++ b/pedidos.py
+@@ -18,3 +18,8 @@ def cancelable(estado):
+ 
+ def vencido(creado, hoy, plazo):
+     return (hoy - creado).days >= plazo
++
++
++def cancelar(pedido):
++    pedido["estado"] = "cancelado"
++    return pedido

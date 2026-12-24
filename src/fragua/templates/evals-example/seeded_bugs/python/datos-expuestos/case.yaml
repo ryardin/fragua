@@ -1,0 +1,6 @@
+schema_version: 1
+kind: seeded
+bug_type: sensitive-data-exposure
+file: textos.py
+title: Texto del recibo de pago
+body: El recibo tiene que decir cuánto se pagó y con qué tarjeta, sin mostrar el número completo.

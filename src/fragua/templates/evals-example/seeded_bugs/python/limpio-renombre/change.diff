@@ -1,7 +1,0 @@
---- a/totales.py
-+++ b/totales.py
-@@ -1,2 +1,2 @@
--def total(xs):
--    return sum(x.precio * x.cantidad for x in xs)
-+def total(lineas):
-+    return sum(linea.precio * linea.cantidad for linea in lineas)

@@ -1,0 +1,6 @@
+schema_version: 1
+kind: seeded
+bug_type: lost-update
+file: stock.py
+title: Mover stock entre depósitos
+body: Pasar una cantidad de un producto de un depósito a otro, si el de origen tiene suficiente.

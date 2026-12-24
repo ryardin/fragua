@@ -144,6 +144,11 @@ def create_example_dataset(target: Path, *, online: bool = False) -> None:
         _write(folder / "acceptance" / "acceptance_test.py", case.acceptance)
     for name in ("intake_set", "seeded_bugs"):
         shutil.copytree(example / name, target / name)
+    # Los bugs sembrados se aplican sobre la misma versión de la tienda que el golden set.
+    origin = {"repo": repo, "source": source, "base_commit": base}
+    for path in sorted((target / "seeded_bugs").glob("*/*/case.yaml")):
+        spec = yaml.safe_load(path.read_bytes()) | origin
+        _write(path, yaml.safe_dump(spec, allow_unicode=True, sort_keys=False))
     _write(target / ".gitattributes", "* text=auto eol=lf\n*.diff -text\n")
     _commit(target, "Dataset de ejemplo")
     if gaps := load_dataset(target).gaps():

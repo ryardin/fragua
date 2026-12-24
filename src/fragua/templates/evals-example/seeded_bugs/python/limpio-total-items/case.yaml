@@ -1,0 +1,4 @@
+schema_version: 1
+kind: clean
+title: Cantidad de unidades de un pedido
+body: Sumar las unidades de todas las líneas de un pedido.

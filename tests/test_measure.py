@@ -106,10 +106,11 @@ def test_measurement_and_issue_have_their_own_limits(
 def test_measured_repo_does_not_need_to_be_connected(
     config: FraguaConfig, cases: tuple[GoldenCase, ...]
 ) -> None:
-    measured = with_measured_repos(config, cases)
+    repos = [(case.spec.repo, case.spec.stack) for case in cases]
+    measured = with_measured_repos(config, repos)
     assert measured.repo("fragua-example/tienda").stack == "python"
     assert len(measured.repos.repos) == len(config.repos.repos) + 1
-    assert with_measured_repos(measured, cases) == measured
+    assert with_measured_repos(measured, repos) == measured
 
 
 # --- Qué se mide

@@ -1,0 +1,4 @@
+schema_version: 1
+kind: clean
+title: Valor del stock
+body: 'Calcular cuánto vale el stock: cantidad de cada producto por su precio.'

@@ -68,18 +68,31 @@ class IntakeSpec(StrictModel):
 
 
 class SeededBugSpec(StrictModel):
-    """`clean` es un diff correcto: sirve para medir falsos positivos."""
+    """`clean` es un diff correcto: sirve para medir falsos positivos.
+
+    Para medir al Reviewer con un modelo real, el caso dice también qué pedido resuelve el diff
+    (`title`, `body`) y sobre qué versión de qué repo se aplica (`repo`, `source`, `base_commit`).
+    """
 
     schema_version: int
     kind: Literal["seeded", "clean"]
     bug_type: str | None = None
     file: str | None = None
+    title: NonEmpty | None = None
+    body: str = ""
+    repo: RepoName | None = None
+    source: NonEmpty | None = None
+    """`https://github.com/dueño/repo`, o un clon local: ruta absoluta o relativa al dataset."""
+    base_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] | None = None
 
     @model_validator(mode="after")
     def _location_matches_kind(self) -> Self:
         given = (self.bug_type is not None, self.file is not None)
         if given != (self.kind == "seeded",) * 2:
             raise ValueError("`bug_type` y `file` van en los casos `seeded`, y solo en esos")
+        origin = (self.title, self.repo, self.source, self.base_commit)
+        if any(part is not None for part in origin) and None in origin:
+            raise ValueError("`title`, `repo`, `source` y `base_commit` van juntos")
         return self
 
 
@@ -105,6 +118,8 @@ class SeededBugCase:
     stack: str
     spec: SeededBugSpec
     diff: str
+    source: Path | str | None = None
+    """Carpeta del clon, o dirección del repo en GitHub; `None` si el caso no dice cuál."""
 
 
 @dataclass(frozen=True)
@@ -149,6 +164,10 @@ def _spec[M: BaseModel](folder: Path, model: type[M], kind: str) -> M:
     return parse_yaml(_read(path), model, kind=kind, file=str(path))
 
 
+def _location(root: Path, source: str) -> Path | str:
+    return source if _GITHUB.fullmatch(source) else (root / source).resolve()
+
+
 def _golden(root: Path, folder: Path) -> GoldenCase:
     spec = _spec(folder, GoldenSpec, "golden_case")
     if folder.parent.name != spec.repo.replace("/", "__"):
@@ -159,7 +178,7 @@ def _golden(root: Path, folder: Path) -> GoldenCase:
     return GoldenCase(
         id=f"{spec.repo}/{folder.name}",
         spec=spec,
-        source=spec.source if _GITHUB.fullmatch(spec.source) else (root / spec.source).resolve(),
+        source=_location(root, spec.source),
         reference_diff=_read(folder / "reference.diff"),
         acceptance_dir=acceptance,
     )
@@ -169,12 +188,14 @@ def _intake(folder: Path) -> IntakeCase:
     return IntakeCase(folder.name, _spec(folder, IntakeSpec, "intake_case"))
 
 
-def _bug(folder: Path) -> SeededBugCase:
+def _bug(root: Path, folder: Path) -> SeededBugCase:
+    spec = _spec(folder, SeededBugSpec, "seeded_bug")
     return SeededBugCase(
         id=f"{folder.parent.name}/{folder.name}",
         stack=folder.parent.name,
-        spec=_spec(folder, SeededBugSpec, "seeded_bug"),
+        spec=spec,
         diff=_read(folder / "change.diff"),
+        source=None if spec.source is None else _location(root, spec.source),
     )
 
 
@@ -188,5 +209,5 @@ def load_dataset(root: Path) -> Dataset:
     return Dataset(
         golden=collect("golden_set/*/*", lambda folder: _golden(root, folder)),
         intake=collect("intake_set/*", _intake),
-        bugs=collect("seeded_bugs/*/*", _bug),
+        bugs=collect("seeded_bugs/*/*", lambda folder: _bug(root, folder)),
     )

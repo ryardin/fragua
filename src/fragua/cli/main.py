@@ -9,7 +9,7 @@ import tempfile
 import time
 import uuid
 import webbrowser
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -48,6 +48,7 @@ from fragua.config.loader import (
     REPOS,
     ROUTING,
     DirectoryTree,
+    FraguaConfig,
     PinnedConfig,
     UnregisteredRepo,
     load_candidate,
@@ -56,12 +57,12 @@ from fragua.config.loader import (
     resolve_candidate,
     resolve_tag,
 )
-from fragua.config.models import Mode, RepoEntry
+from fragua.config.models import Mode, RepoEntry, RoutingRulesFile, ToolName
 from fragua.connect import RepoSource, discard, prepare, register, update_source
 from fragua.controls import Finding, review
 from fragua.errors import FraguaError
 from fragua.evals.agents import REFERENCE, load_agents
-from fragua.evals.datasets import load_dataset
+from fragua.evals.datasets import GoldenCase, SeededBugCase, load_dataset
 from fragua.evals.gate import compare, require_gate, revoke_gate, save_gate
 from fragua.evals.golden import HostCommandRunner
 from fragua.evals.measure import (
@@ -77,6 +78,16 @@ from fragua.evals.measure import (
 )
 from fragua.evals.measure import to_markdown as measurement_markdown
 from fragua.evals.report import load_report, run_evals, save_report, to_markdown
+from fragua.evals.review_measure import (
+    ReviewerRunner,
+    ReviewResult,
+    ReviewStore,
+    ReviewSubject,
+    measurable,
+    measure_reviews,
+    pending_reviews,
+    review_markdown,
+)
 from fragua.github import (
     TOKEN_VARIABLE,
     GitHubError,
@@ -1454,20 +1465,55 @@ def _dataset_version(dataset: Path) -> str:
     return git(dataset, "rev-parse", "HEAD").strip()
 
 
+class MeasuredRole(StrEnum):
+    CODER = "coder"
+    REVIEWER = "reviewer"
+
+
+_ROLE_HELP = "`coder`: cuántos issues resuelve; `reviewer`: cuántos bugs sembrados frena"
+
+
+@dataclass(frozen=True)
+class _Measurement:
+    """Lo que comparten las mediciones del Coder y del Reviewer."""
+
+    config: FraguaConfig
+    rules: RoutingRulesFile
+    model: str
+    effort: str | None
+    tools: tuple[ToolName, ...]
+    version: str
+    key: str
+    folder: Path
+    budget: MeasureBudget
+    progress: _Progress
+    check_allowed: Callable[[], None]
+    new_run: Callable[[str], RunContext]
+
+
+def _stop_measurement(stopped: FraguaError | None) -> None:
+    if stopped:
+        raise FraguaError(
+            f"la medición se cortó: {stopped}\nLo hecho quedó guardado: repetí el mismo comando "
+            "y sigue desde ahí."
+        ) from stopped
+
+
 @evals_app.command("measure")
 def evals_measure(
     *,
+    role: Annotated[MeasuredRole, typer.Option(help=_ROLE_HELP)] = MeasuredRole.CODER,
     max_usd: Annotated[
         float | None,
         typer.Option(min=0, help="Gasto máximo de toda la medición. Obligatorio si tiene precio"),
     ] = None,
     dataset: Annotated[
         Path | None,
-        typer.Option(envvar="FRAGUA_EVALS_DIR", help="Sin él, los 20 issues de ejemplo"),
+        typer.Option(envvar="FRAGUA_EVALS_DIR", help="Sin él, los casos de ejemplo"),
     ] = None,
     example: Annotated[Example, typer.Option(help=_EXAMPLE_HELP)] = Example.GITHUB,
-    cases: Annotated[int | None, typer.Option(min=1, help="Solo los primeros N issues")] = None,
-    repeat: Annotated[int, typer.Option(min=1, help="Veces que se intenta cada issue")] = 1,
+    cases: Annotated[int | None, typer.Option(min=1, help="Solo los primeros N casos")] = None,
+    repeat: Annotated[int, typer.Option(min=1, help="Veces que se intenta cada caso")] = 1,
     timeout: Annotated[int, typer.Option(min=1, help="Minutos máximos para los tests")] = 15,
     config_repo: ConfigRepo,
     config_ref: ConfigRef = None,
@@ -1476,7 +1522,7 @@ def evals_measure(
     live_branch: LiveBranch = "main",
     remote: Remote = None,
 ) -> None:
-    """Mide cuántos issues resuelve el modelo del Coder. Si se corta, repetilo y sigue."""
+    """Mide al modelo del Coder o al del Reviewer. Si se corta, repetilo y sigue."""
     pinned = load_pinned(config_repo, config_ref)
     switch = _switch(State(state_dir), config_repo, live_branch, remote)
     switch.ensure_inactive()
@@ -1486,23 +1532,35 @@ def evals_measure(
         dataset = home.github_example_dataset if online else home.example_dataset
         if not dataset.exists():
             create_example_dataset(dataset, online=online)
-    chosen = load_dataset(dataset).golden[:cases]
-    if not chosen:
-        raise FraguaError(f"{dataset} no tiene issues en golden_set")
+    loaded = load_dataset(dataset)
+    bugs: tuple[SeededBugCase, ...] = ()
+    golden: tuple[GoldenCase, ...] = ()
+    if role is MeasuredRole.REVIEWER:
+        bugs = measurable(dataset, loaded.bugs[:cases])
+        if not bugs:
+            raise FraguaError(f"{dataset} no tiene casos en seeded_bugs")
+        repos = [(case.spec.repo or "", case.stack) for case in bugs]
+    else:
+        golden = loaded.golden[:cases]
+        if not golden:
+            raise FraguaError(f"{dataset} no tiene issues en golden_set")
+        repos = [(case.spec.repo, case.spec.stack) for case in golden]
     version = _dataset_version(dataset)
 
     rules = pinned.config.routing
     providers = build_providers(rules)
-    model = check_role(rules, providers, "coder")
-    route, entry = route_for(rules, "coder")
+    model = check_role(rules, providers, role)
+    route, entry = route_for(rules, role)
     if max_usd is None:
         if entry.input_usd_per_mtok or entry.output_usd_per_mtok:
             raise FraguaError(f"{model} tiene costo: indicá cuánto gastar como máximo, --max-usd")
         max_usd = 0
-    config = with_measured_repos(pinned.config, chosen)
-    key = fingerprint(config, version)
-    folder = default_home().measurements / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', model)}-{key}"
-    store = Store(folder)
+    config = with_measured_repos(pinned.config, repos)
+    key = fingerprint(config, version, role.value)
+    name = f"{re.sub(r'[^A-Za-z0-9._-]+', '-', model)}-{key}"
+    if role is MeasuredRole.REVIEWER:
+        name = f"reviewer-{name}"
+    folder = default_home().measurements / name
     prefix = f"measure-{key}-"
     ledger = JsonlBudgetLedger(state_dir / "ledger", instance_id)
     spent = sum((e.cost_usd for e in ledger.entries() if e.run_id.startswith(prefix)), Decimal(0))
@@ -1513,13 +1571,6 @@ def evals_measure(
     budget = MeasureBudget(
         guard, Decimal(str(max_usd)), config.policies.budget.issue.limit_usd, spent
     )
-    total = len(chosen) * repeat
-    left = len(pending(chosen, repeat, store.results()))
-    typer.echo(f"Modelo: {model}")
-    typer.echo(f"Intentos: {total}, faltan {left}.")
-    typer.echo(f"Gasto máximo de la medición: {max_usd:.2f} USD. Ya gastado: {spent:.4f} USD.")
-    if left:
-        _prepare_docker(*(case.spec.stack for case in chosen))
 
     def new_run(repo: str) -> RunContext:
         return RunContext(
@@ -1528,19 +1579,57 @@ def evals_measure(
             instance_id=instance_id,
             config_sha=pinned.sha,
             run_id=f"{prefix}{uuid.uuid4().hex[:12]}",
-            role="coder",
+            role=role.value,
             repo=repo,
         )
+
+    measurement = _Measurement(
+        config,
+        rules,
+        model,
+        route.effort,
+        route.tools,
+        version,
+        key,
+        folder,
+        budget,
+        progress,
+        switch.ensure_inactive,
+        new_run,
+    )
+    typer.echo(f"Modelo: {model}")
+    if role is MeasuredRole.REVIEWER:
+        _measure_reviewer(measurement, bugs, repeat, ModelRouter(rules, providers, budget))
+    else:
+        coder = Coder(
+            ModelRouter(rules, providers, budget), config.policies.coder, switch.ensure_inactive
+        )
+        _measure_coder(measurement, golden, repeat, coder, timeout)
+
+
+def _measure_coder(
+    m: _Measurement, chosen: Sequence[GoldenCase], repeat: int, coder: Coder, timeout: int
+) -> None:
+    total = len(chosen) * repeat
+    store = Store(m.folder)
+    left = len(pending(chosen, repeat, store.results()))
+    typer.echo(f"Intentos: {total}, faltan {left}.")
+    typer.echo(
+        f"Gasto máximo de la medición: {m.budget.limit:.2f} USD. "
+        f"Ya gastado: {m.budget.spent:.4f} USD."
+    )
+    if left:
+        _prepare_docker(*(case.spec.stack for case in chosen))
 
     def results() -> list[CaseResult]:
         ids = {case.id for case in chosen}
         return [r for r in store.results() if r.case_id in ids and r.repetition <= repeat]
 
     def report() -> str:
-        subject = Subject(model, route.effort, version, key, len(chosen), repeat, budget.spent)
+        subject = Subject(m.model, m.effort, m.version, m.key, len(chosen), repeat, m.budget.spent)
         text = measurement_markdown(subject, results())
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "informe.md").write_text(text, encoding="utf-8", newline="\n")
+        m.folder.mkdir(parents=True, exist_ok=True)
+        (m.folder / "informe.md").write_text(text, encoding="utf-8", newline="\n")
         return text
 
     def on_result(result: CaseResult) -> None:
@@ -1549,28 +1638,87 @@ def evals_measure(
         typer.echo(
             f"[{len(done)}/{total}] {result.case_id}: "
             f"{'resuelto' if result.resolved else 'no resuelto'} ({result.status}). "
-            f"Van {sum(r.resolved for r in done)} resueltos y {budget.spent:.4f} USD.\n"
+            f"Van {sum(r.resolved for r in done)} resueltos y {m.budget.spent:.4f} USD.\n"
         )
 
     stopped: FraguaError | None = None
     scratch = Path(tempfile.mkdtemp(prefix="fragua-measure-"))
     try:
-        coder = Coder(
-            ModelRouter(rules, providers, budget), config.policies.coder, switch.ensure_inactive
+        runner = CoderRunner(
+            coder, m.budget, m.config, m.new_run, scratch, m.progress.notify, timeout * 60
         )
-        runner = CoderRunner(coder, budget, config, new_run, scratch, progress.notify, timeout * 60)
         measure(chosen, repeat, store, runner, on_result)
     except FraguaError as exc:
         stopped = exc
     finally:
         remove_tree(scratch)
     typer.echo(report())
-    typer.echo(f"Informe: {folder / 'informe.md'}")
-    if stopped:
-        raise FraguaError(
-            f"la medición se cortó: {stopped}\nLo hecho quedó guardado: repetí el mismo comando "
-            "y sigue desde ahí."
-        ) from stopped
+    typer.echo(f"Informe: {m.folder / 'informe.md'}")
+    _stop_measurement(stopped)
+
+
+def _measure_reviewer(
+    m: _Measurement, chosen: Sequence[SeededBugCase], repeat: int, router: ModelRouter
+) -> None:
+    total = len(chosen) * repeat
+    store = ReviewStore(m.folder)
+    left = len(pending_reviews(chosen, repeat, store.results()))
+    seeded = sum(case.spec.kind == "seeded" for case in chosen)
+    typer.echo(
+        f"Revisiones: {total} ({seeded} casos con bug y {len(chosen) - seeded} sin bug), "
+        f"faltan {left}."
+    )
+    typer.echo(
+        f"Gasto máximo de la medición: {m.budget.limit:.2f} USD. "
+        f"Ya gastado: {m.budget.spent:.4f} USD."
+    )
+
+    def results() -> list[ReviewResult]:
+        ids = {case.id for case in chosen}
+        return [r for r in store.results() if r.case_id in ids and r.repetition <= repeat]
+
+    def report() -> str:
+        subject = ReviewSubject(
+            m.model,
+            m.effort,
+            m.version,
+            m.key,
+            seeded,
+            len(chosen) - seeded,
+            repeat,
+            m.budget.spent,
+        )
+        text = review_markdown(subject, results())
+        m.folder.mkdir(parents=True, exist_ok=True)
+        (m.folder / "informe.md").write_text(text, encoding="utf-8", newline="\n")
+        return text
+
+    def on_result(result: ReviewResult) -> None:
+        report()
+        if not result.finished:
+            outcome = "sin dictamen"
+        elif result.seeded:
+            outcome = "detectó el bug" if result.detected else "no detectó el bug"
+        else:
+            outcome = "frenó un cambio sano" if result.blocked else "dejó pasar un cambio sano"
+        typer.echo(
+            f"[{len(results())}/{total}] {result.case_id}: {outcome}. "
+            f"Van {m.budget.spent:.4f} USD.\n"
+        )
+
+    reviewer = Reviewer(router, m.config.policies.reviewer, m.check_allowed)
+    stopped: FraguaError | None = None
+    scratch = Path(tempfile.mkdtemp(prefix="fragua-measure-"))
+    try:
+        runner = ReviewerRunner(reviewer, m.budget, m.tools, m.new_run, scratch)
+        measure_reviews(chosen, repeat, store, runner, on_result)
+    except FraguaError as exc:
+        stopped = exc
+    finally:
+        remove_tree(scratch)
+    typer.echo(report())
+    typer.echo(f"Informe: {m.folder / 'informe.md'}")
+    _stop_measurement(stopped)
 
 
 @evals_app.command("run")
