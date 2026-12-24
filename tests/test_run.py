@@ -33,6 +33,8 @@ from tests.test_app import TOKEN, FakeApi, credentials, ready_api
 
 REPO = "org/tienda"
 WHEN = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+PULL = 12
+"""El número de los PRs que abre el writer falso."""
 
 
 def marking(number: int, actor: str = "ana", minutes: int = 0, event: int | None = None) -> Marking:
@@ -370,6 +372,7 @@ class FakeWriter:
     reviews: list[tuple[str, str, tuple[LineComment, ...]]] = field(
         default_factory=list[tuple[str, str, tuple[LineComment, ...]]]
     )
+    pull_comments: list[str] = field(default_factory=list[str])
 
     def ensure_labels(self, repo: str) -> None:
         self.calls.append("labels")
@@ -380,7 +383,11 @@ class FakeWriter:
         self.calls.append(f"{current}->{target}")
 
     def comment(self, repo: str, number: int, body: str) -> None:
-        self.calls.append(f"comentario: {body}")
+        if number == PULL:
+            # Los comentarios en el PR van aparte: los del issue cuentan la historia.
+            self.pull_comments.append(body)
+        else:
+            self.calls.append(f"comentario: {body}")
 
     def push(
         self,
@@ -401,7 +408,7 @@ class FakeWriter:
     def open_draft(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:
         self.calls.append(f"PR {branch} -> {base}: {title}")
         self.bodies.append(body)
-        return PullRequest(12, f"https://github.com/{repo}/pull/12", draft=True)
+        return PullRequest(PULL, f"https://github.com/{repo}/pull/{PULL}", draft=True)
 
     def pull_state(self, repo: str, number: int) -> PullState:
         self.calls.append(f"estado del PR #{number}")

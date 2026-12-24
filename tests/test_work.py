@@ -24,6 +24,7 @@ from fragua.coder.propose import Project
 from fragua.coder.verify import Verification
 from fragua.config.loader import load_pinned
 from fragua.config.models import Mode, RepoEntry
+from fragua.decision import TITLE
 from fragua.errors import FraguaError
 from fragua.github import GitHubError, Issue
 from fragua.gitio import git
@@ -87,7 +88,7 @@ def setup(tmp_path: Path) -> Setup:
 # Nombres y textos
 
 
-HUMAN = LEVEL.format(title="Nivel 2: necesita la aprobación de una persona")
+HUMAN = LEVEL.format(title="Nivel 2: necesita la aprobación de una persona", number=12)
 
 
 def test_branch_names_are_readable_and_safe() -> None:
@@ -277,8 +278,18 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         },
     }
     kinds = [e.data["kind"] for e in setup.sink.events if e.event == "effect_executed"]
-    assert kinds == ["label", "label", "push", "pull_request", "check", "comment", "label"]
+    assert kinds == [
+        "label",
+        "label",
+        "push",
+        "pull_request",
+        "check",
+        "comment",
+        "comment",
+        "label",
+    ]
     assert setup.writer.checks == [("c0ffee", "fragua/risk-level", "neutral")]
+    assert [body.splitlines()[0] for body in setup.writer.pull_comments] == [TITLE]
     assert "Abrí el PR https://github.com/org/tienda/pull/12" in setup.messages[-2]
 
 
@@ -1077,6 +1088,7 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     monkeypatch.setattr(cli, "_inspector", inspector)
     api.on("POST", f"{PULLS}/12/reviews", httpx.Response(200, json={}))
     api.on("POST", "/repos/org/tienda/check-runs", httpx.Response(201, json={"id": 1}))
+    api.on("POST", f"{ISSUES}/12/comments", httpx.Response(201, json={"id": 2}))
     result = CliRunner().invoke(cli.app, ["run", "--once"])
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "Modelo: anthropic/modelo. Reviewer: anthropic/modelo" in result.output
@@ -1089,6 +1101,11 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     assert calls.count(f"POST {PULLS}") == 1
     labels = [json.loads(r.content) for r in api.seen if r.url.path == f"{ISSUES}/7/labels"]
     assert labels == [{"labels": ["in-progress"]}, {"labels": ["needs-human-approval"]}]
+    decision = json.loads(
+        next(r for r in api.seen if r.url.path == f"{ISSUES}/12/comments").content
+    )
+    assert decision["body"].startswith(TITLE)
+    assert "**Costo:** 0.0000 USD en este issue hasta ahora." in decision["body"]
     assert calls.count("DELETE /installation/token") == calls.count(
         "POST /app/installations/7/access_tokens"
     )
