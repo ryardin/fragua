@@ -29,6 +29,7 @@ from fragua.app.pulls import (
     PullRequest,
     PullReview,
     PullState,
+    Queue,
 )
 from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
@@ -100,6 +101,10 @@ class GitHubWriter(Protocol):
     def ready(self, repo: str, number: int) -> None: ...
 
     def merge(self, repo: str, number: int, sha: str, title: str) -> Merged: ...
+
+    def queue(self, repo: str, number: int) -> Queue: ...
+
+    def enqueue(self, repo: str, number: int, sha: str) -> Merged: ...
 
     def delete_branch(self, repo: str, branch: str) -> None: ...
 
@@ -213,6 +218,16 @@ class GuardedIssue:
             EffectKind.MERGE,
             f"#{self.number}: integrar el PR #{number} en {sha[:12]}",
             lambda: self.writer.merge(self.repo, number, sha, title),
+        )
+
+    def queue(self, number: int) -> Queue:
+        return self.writer.queue(self.repo, number)
+
+    def enqueue(self, number: int, sha: str) -> Merged:
+        return self._write(
+            EffectKind.MERGE,
+            f"#{self.number}: poner el PR #{number} en la merge queue en {sha[:12]}",
+            lambda: self.writer.enqueue(self.repo, number, sha),
         )
 
     def delete_branch(self, branch: str) -> None:

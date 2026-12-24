@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from fragua.app.pulls import PullDetails, PullReview, PullState
+from fragua.app.pulls import PullDetails, PullReview, PullState, Queue
 from fragua.gitio import git, git_bytes
 
 APPROVED: Final = "APPROVED"
@@ -53,14 +53,18 @@ def has_news(
     reviews: Sequence[PullReview],
     allows: Callable[[str], bool],
     seen: object,
+    queue: Queue | None = None,
 ) -> bool:
     """Si un PR que espera aprobación cambió de una forma que hay que atender.
 
     Se integró o se cerró, o tiene una aprobación que todavía no se miró. `seen` es la última
-    aprobación que se vio que no valía: no se vuelve a avisar por ella.
+    aprobación que se vio que no valía: no se vuelve a avisar por ella. Si Fragua lo puso en la
+    merge queue (`queue`), solo es novedad que salga de ella.
     """
     if details.state is not PullState.OPEN:
         return True
+    if queue is not None:
+        return not queue.queued
     found = approval(reviews, allows)
     return found is not None and found.review != seen
 

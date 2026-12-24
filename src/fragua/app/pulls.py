@@ -117,6 +117,7 @@ class PullReview:
 
 class Merge(StrEnum):
     MERGED = "integrado"
+    QUEUED = "en la cola"
     MOVED = "movido"
     """La punta del PR ya no es el commit indicado: hay que volver a mirar."""
     REFUSED = "rechazado"
@@ -129,8 +130,76 @@ class Merged:
     """Lo que dijo GitHub si no integró."""
 
 
+def _graph_error(response: httpx.Response) -> str | None:
+    """El primer error de una respuesta de GraphQL, o None si no hubo."""
+    try:
+        errors = TypeAdapter(_GraphErrors).validate_json(response.content).errors
+    except ValidationError:
+        return "respuesta inesperada"
+    if not errors:
+        return None
+    return errors[0].message or "error sin detalle"
+
+
 class _MergeReply(BaseModel):
     message: str = ""
+
+
+@dataclass(frozen=True)
+class Queue:
+    """La merge queue de la rama base del PR, vista desde el PR."""
+
+    enabled: bool
+    queued: bool
+    """El PR está en la cola ahora."""
+    removed: str | None = None
+    """Por qué salió de la cola la última vez, si salió alguna vez."""
+
+
+class _Removed(BaseModel):
+    reason: str | None = None
+
+
+class _Timeline(BaseModel):
+    nodes: list[_Removed]
+
+
+class _QueuePull(BaseModel):
+    isMergeQueueEnabled: bool
+    isInMergeQueue: bool
+    timelineItems: _Timeline
+
+
+class _QueueRepo(BaseModel):
+    pullRequest: _QueuePull
+
+
+class _QueueData(BaseModel):
+    repository: _QueueRepo
+
+
+class _QueueReply(BaseModel):
+    data: _QueueData
+
+
+_QUEUE: Final = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, "
+    "name: $name) { pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue "
+    "timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) "
+    "{ nodes { ... on RemovedFromMergeQueueEvent { reason } } } } } }"
+)
+_ENQUEUE: Final = (
+    "mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: "
+    "{pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { state } } }"
+)
+
+
+class _GraphError(BaseModel):
+    message: str = ""
+
+
+class _GraphErrors(BaseModel):
+    errors: list[_GraphError] | None = None
 
 
 _READY: Final = (
@@ -290,8 +359,34 @@ class PullClient:
             {"query": _READY, "variables": {"id": node}},
         )
         expect(response, HTTPStatus.OK, f"sacar de borrador el PR #{number}")
-        if b'"errors"' in response.content:
+        if _graph_error(response) is not None:
             raise GitHubError(f"no se pudo sacar de borrador el PR #{number}")
+
+    def queue(self, repo: str, number: int) -> Queue:
+        """Si la rama base tiene merge queue, si el PR está en ella y por qué salió."""
+        owner, name = repo.split("/", 1)
+        variables: dict[str, object] = {"owner": owner, "name": name, "number": number}
+        response = self._graph({"query": _QUEUE, "variables": variables}, repo)
+        expect(response, HTTPStatus.OK, f"leer la merge queue del PR #{number}")
+        if _graph_error(response) is not None:
+            raise GitHubError(f"no se pudo leer la merge queue del PR #{number}")
+        pull = parse(TypeAdapter(_QueueReply), response.content).data.repository.pullRequest
+        removed = pull.timelineItems.nodes
+        reason = (removed[-1].reason or "sin motivo") if removed else None
+        return Queue(pull.isMergeQueueEnabled, pull.isInMergeQueue, reason)
+
+    def enqueue(self, repo: str, number: int, sha: str) -> Merged:
+        """Pone el PR en la merge queue, solo si su punta sigue siendo `sha`."""
+        _, node = self._details(repo, number)
+        variables: dict[str, object] = {"id": node, "head": sha}
+        response = self._graph({"query": _ENQUEUE, "variables": variables}, repo)
+        expect(response, HTTPStatus.OK, f"poner el PR #{number} en la merge queue")
+        if (error := _graph_error(response)) is not None:
+            return Merged(Merge.REFUSED, error[:_MAX_TITLE])
+        return Merged(Merge.QUEUED)
+
+    def _graph(self, body: dict[str, object], repo: str) -> httpx.Response:
+        return send(self.client, "POST", "/graphql", api_headers(self.token(repo)), body)
 
     def merge(self, repo: str, number: int, sha: str, title: str) -> Merged:
         """Integra con squash, solo si la punta del PR sigue siendo `sha`."""
@@ -489,3 +584,9 @@ class RepoWriter:
 
     def merge(self, repo: str, number: int, sha: str, title: str) -> Merged:
         return self.pulls.merge(repo, number, sha, title)
+
+    def queue(self, repo: str, number: int) -> Queue:
+        return self.pulls.queue(repo, number)
+
+    def enqueue(self, repo: str, number: int, sha: str) -> Merged:
+        return self.pulls.enqueue(repo, number, sha)

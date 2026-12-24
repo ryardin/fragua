@@ -607,8 +607,11 @@ def _news(pulls: PullClient, item: Item, repo: RepoEntry) -> bool:
     if not isinstance(number, int):
         return False
     details = pulls.details(repo.name, number)
-    reviews = pulls.reviews(repo.name, number) if details.state is PullState.OPEN else []
-    return has_news(details, reviews, repo.allows, item.data.get("approval_seen"))
+    opened = details.state is PullState.OPEN
+    reviews = pulls.reviews(repo.name, number) if opened else []
+    # En la merge queue lo que importa es si sigue ahí.
+    queue = pulls.queue(repo.name, number) if opened and item.data.get("queued") else None
+    return has_news(details, reviews, repo.allows, item.data.get("approval_seen"), queue)
 
 
 def _fetcher(tokens: TokenCache) -> Callable[[Job, Path, tuple[str, ...]], None]:

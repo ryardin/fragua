@@ -20,6 +20,7 @@ from fragua.app.pulls import (
     PullRequest,
     PullReview,
     PullState,
+    Queue,
 )
 from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
@@ -389,6 +390,10 @@ class FakeWriter:
     merges: list[Merged] = field(default_factory=list[Merged])
     """Qué responde GitHub a cada intento de integrar; si se acaban, integra."""
     drafts: bool = True
+    lane: Queue = field(default_factory=lambda: Queue(enabled=False, queued=False))
+    """La merge queue de la rama base, vista desde el PR."""
+    queued: list[str] = field(default_factory=list[str])
+    """Los commits que Fragua puso en la cola."""
     pull_comments: list[str] = field(default_factory=list[str])
 
     def ensure_labels(self, repo: str) -> None:
@@ -461,6 +466,14 @@ class FakeWriter:
 
     def delete_branch(self, repo: str, branch: str) -> None:
         self.calls.append(f"borrar {branch}")
+
+    def queue(self, repo: str, number: int) -> Queue:
+        return self.lane
+
+    def enqueue(self, repo: str, number: int, sha: str) -> Merged:
+        self.calls.append(f"a la cola el PR #{number} en {sha}")
+        self.queued.append(sha)
+        return self.merges.pop(0) if self.merges else Merged(Merge.QUEUED)
 
 
 @dataclass
