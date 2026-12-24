@@ -297,7 +297,7 @@ def test_run_reviews_with_the_minimum_of_the_issue_repo(
         return ()
 
     monkeypatch.setattr(cli, "review", review)
-    reviewer = cli._reviewer(home.config)  # pyright: ignore[reportPrivateUsage]
+    reviewer = cli._controls(home.config)  # pyright: ignore[reportPrivateUsage]
     measured, generated = Measured({}), Regenerated()
     verified = Verification("passed", "", measured, generated)
     assert reviewer(fake_job(entry), Path("copia"), "base", "arbol", verified) == ()

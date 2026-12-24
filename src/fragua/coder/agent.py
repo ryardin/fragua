@@ -70,6 +70,8 @@ class Previous(StrEnum):
     """La base cambió y con ella fallan los tests: la evidencia es la verificación."""
     CONTROLS = "controls"
     """Los controles de Fragua marcaron la propuesta: la evidencia es lo que marcaron."""
+    REVIEW = "review"
+    """El Reviewer bloqueó la propuesta: la evidencia son sus bloqueos."""
 
 
 class NewTests(StrEnum):
@@ -196,6 +198,14 @@ def _previous(task: Task) -> list[str | Untrusted]:
                 "tests, pero los controles de Fragua lo marcaron. Corregí lo que indican sin "
                 "deshacer lo que sirve:",
                 Untrusted(task.evidence, "controles de Fragua"),
+            ]
+        case Previous.REVIEW:
+            return [
+                "Ya hiciste un cambio para este pedido y está aplicado en la copia. Pasó los "
+                "tests y la CI del repo, pero otro modelo lo revisó y encontró problemas que "
+                "bloquean el PR. Corregí los que correspondan sin deshacer lo que sirve; si "
+                "alguno no corresponde, explicá por qué en el resumen:",
+                Untrusted(task.evidence, "revisión del Reviewer"),
             ]
 
 

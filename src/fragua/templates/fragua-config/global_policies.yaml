@@ -25,7 +25,7 @@ evals:
 coder:
   max_retries: 2 # correcciones después de una verificación fallida
   max_steps: 60 # llamadas al modelo por pedido
-  max_pr_retries: 2 # correcciones de un PR abierto, cuando falla la CI del repo
+  max_pr_retries: 2 # correcciones de un PR abierto: cuando falla la CI o el Reviewer bloquea
 
 # Por dónde iba el trabajo de un issue que quedó a medias (Ctrl+C o un corte).
 checkpoints:
@@ -37,3 +37,7 @@ checkpoints:
 # Controles de Fragua sobre cada propuesta, publicados como checks `fragua/...` en el PR.
 controls:
   min_diff_coverage: 80 # % de las líneas de código cambiadas que tienen que correr los tests
+
+# El Reviewer: otro modelo que revisa cada PR después de la CI, sin ver lo que hizo el Coder.
+reviewer:
+  max_steps: 30 # llamadas al modelo por revisión

@@ -9,7 +9,9 @@
 Con el PR abierto, Fragua espera la CI del repo. Si falla, la repite una vez sin cambios, por si
 hay un test inestable. Si sigue fallando, el Coder la corrige con el log, hasta `max_pr_retries`
 veces; cada corrección es un commit nuevo en el PR. Los controles de Fragua se publican en cada
-commit como checks `fragua/...`; si alguno falla, el Coder también lo corrige.
+commit como checks `fragua/...`; si alguno falla, el Coder también lo corrige. Con la CI en verde
+revisa el Reviewer, otro modelo: publica una review de comentario y, si bloquea, el Coder corrige
+con el mismo contador.
 
 Después de cada paso queda un checkpoint. Si Fragua se detiene, al volver retoma desde ahí: el
 Coder sigue con su cambio a medias, o el PR se pone al día con la base y se verifica de nuevo
@@ -41,6 +43,8 @@ from fragua.controls import CONCLUSIONS, Finding, describe, evidence, failed, re
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import GitError, git, git_bytes
 from fragua.proposals import Proposal, printable, render
+from fragua.review import Review, publication, signals
+from fragua.review import evidence as blocking
 from fragua.run import Job
 from fragua.state.labels import Status
 from fragua.state.store import Checkpoint
@@ -162,6 +166,24 @@ CONTROLS_NOT_FIXED: Final = (
 CONTROLS_NO_BUDGET: Final = (
     "Los controles de Fragua marcaron problemas y se agotó el presupuesto de este issue antes "
     "de corregirlos. Lo deja para que decida una persona."
+)
+REVIEW_BLOCKED: Final = (
+    "El Reviewer bloqueó el PR y no quedan correcciones (`coder.max_pr_retries`). "
+    "Lo deja para que decida una persona."
+)
+REVIEW_NOT_FIXED: Final = (
+    "El Reviewer bloqueó el PR y el Coder no lo corrigió. Lo deja para que decida una persona."
+)
+REVIEW_NO_BUDGET: Final = (
+    "El Reviewer bloqueó el PR y se agotó el presupuesto de este issue antes de corregirlo. "
+    "Lo deja para que decida una persona."
+)
+BLOCKS: Final = "el Reviewer bloquea el PR"
+FIX_REVIEW: Final = "Corregir lo que bloqueó el Reviewer (#{number})"
+REVIEWED: Final = "El Reviewer no encontró bloqueos."
+REVIEWED_RISKS: Final = "El Reviewer no encontró bloqueos; marcó {risks}: miralos en su revisión."
+NOT_REVIEWED: Final = (
+    "No hubo revisión del Reviewer: no pudo terminar. El motivo quedó donde corre Fragua."
 )
 _LISTED_CHECKS: Final = 10
 _LOGGED_CHECKS: Final = 3
@@ -425,6 +447,8 @@ class Coding:
         )
     )
     """Los controles de Fragua sobre una propuesta (árbol) hecha sobre otro árbol."""
+    reviewer: Callable[[Job, Path, str, str, str], Review] | None = None
+    """El Reviewer: recibe la copia, el commit base, el diff y lo que dijeron controles y CI."""
 
     def work(self, job: Job) -> None:
         self._start(job, None)
@@ -562,6 +586,7 @@ class Coding:
         """Con el PR abierto: corrige lo que marquen los controles, espera la CI y termina."""
         issue = job.issue
         flaky, waited = False, False
+        reviewed: Review | str | None = None
         while True:
             if failing := failed(state.findings):
                 if state.retries >= self.max_retries:
@@ -579,8 +604,27 @@ class Coding:
             ci, first_flaky = self._wait(job, state, rerun=rerun and not waited)
             flaky = flaky or first_flaky
             waited = True
+            if ci.result is CiResult.TIMEOUT:
+                self._give_up(job, state, ci, CI_TIMEOUT, "ci_timeout")
+                return
             if ci.result is not CiResult.FAILED:
-                break
+                reviewed = self._review(job, state, ci)
+                if not isinstance(reviewed, Review) or not reviewed.blocks:
+                    break
+                if state.retries >= self.max_retries:
+                    self._give_up(job, state, None, REVIEW_BLOCKED, "review_blocked", why=BLOCKS)
+                    return
+                self.notify(
+                    f"El Reviewer bloqueó el PR. El Coder lo corrige "
+                    f"(corrección {state.retries + 1} de {self.max_retries})…"
+                )
+                retry = Retry(state.base, state.tree, Previous.REVIEW, blocking(reviewed))
+                count = len(reviewed.blocks)
+                found = f"{count} {'bloqueo' if count == 1 else 'bloqueos'}"
+                note = f"El Reviewer bloqueó el PR ({found})."
+                if not self._correct(job, state, retry, note, None):
+                    return
+                continue
             if state.retries >= self.max_retries:
                 self._give_up(job, state, ci, CI_FAILED, "ci_failed")
                 return
@@ -595,15 +639,49 @@ class Coding:
             retry = Retry(state.base, state.tree, Previous.CI, logs)
             if not self._correct(job, state, retry, f"Falló {_names(ci)}.", ci):
                 return
-        if ci.result is CiResult.TIMEOUT:
-            self._give_up(job, state, ci, CI_TIMEOUT, "ci_timeout")
-            return
         note = CI_FLAKY if flaky else CI_NONE if ci.result is CiResult.NONE else CI_PASSED
+        record: dict[str, JsonValue] = {**state.record(ci), "flaky": flaky}
+        match reviewed:
+            case Review():
+                risks = len(reviewed.risks)
+                listed = f"{risks} {'riesgo' if risks == 1 else 'riesgos'}"
+                note += " " + (REVIEWED_RISKS.format(risks=listed) if risks else REVIEWED)
+                record["review"] = {"risks": signals(reviewed)}  # pyright: ignore[reportArgumentType]
+            case str():
+                note += " " + NOT_REVIEWED
+                record["review"] = {"error": reviewed}
+            case None:
+                pass
         fixes = f"\n\nCorrecciones:\n{_history(state)}" if state.history else ""
         issue.comment(for_github(f"{state.opened} {note} {REVIEW}{fixes}"))
         issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
-        issue.save(Status.NEEDS_HUMAN_APPROVAL, {**state.record(ci), "flaky": flaky})
+        issue.save(Status.NEEDS_HUMAN_APPROVAL, record)
         self.notify(f"{job.repo.name}#{issue.number}: {note} Queda para que lo revises.")
+
+    def _review(self, job: Job, state: _Pull, ci: CiRun) -> Review | str | None:
+        """El Reviewer revisa el último commit y lo publica. Si no pudo revisar, el motivo."""
+        if self.reviewer is None or state.source is None:
+            return None
+        self.notify("La CI pasó. Revisa el Reviewer…")
+        source = state.source
+        diff = patch(source, tree_of(source, state.base), state.tree)
+        checks = "\n".join(
+            [
+                *(f"{item.name}: {item.verdict.value}. {item.title}" for item in state.findings),
+                f"CI del repo: {ci.result.value}",
+            ]
+        )
+        try:
+            reviewed = self.reviewer(job, source, state.base, diff, checks)
+        except FraguaError as exc:
+            if isinstance(exc, Cancelled) or isinstance(exc.__cause__, KeyboardInterrupt):
+                raise KeyboardInterrupt from exc
+            job.issue.run.emit("review_failed", {"reason": str(exc)[:500]})
+            self.notify(f"El Reviewer no pudo revisar: {exc}")
+            return printable(str(exc))
+        body, comments = publication(reviewed, diff, lambda text: quiet_mentions(printable(text)))
+        job.issue.review(state.number, state.commit, for_github(body), comments)
+        return reviewed
 
     def _keep(self, job: Job, state: _Pull) -> None:
         job.issue.keep(state.saved().model_dump(mode="json"))
@@ -688,7 +766,7 @@ class Coding:
         try:
             fixed = self.solve(job, retry)
         except NoBudget:
-            self._give_up(job, state, ci, texts.no_budget, "no_budget")
+            self._give_up(job, state, ci, texts.no_budget, "no_budget", why=texts.why)
             return False
         outcome = fixed.proposal.outcome
         if isinstance(outcome.error, Cancelled):
@@ -698,7 +776,7 @@ class Coding:
         start = retry.tree or tree_of(source, retry.base)
         tree = outcome.attempts[-1].tree if outcome.attempts else start
         if outcome.status is not Result.SOLVED or tree == start:
-            self._give_up(job, state, ci, texts.not_fixed, "not_fixed")
+            self._give_up(job, state, ci, texts.not_fixed, "not_fixed", why=texts.why)
             return False
         if self._changes_data(job, outcome.files, state.record(ci)):
             return False
@@ -747,13 +825,16 @@ class Coding:
         text: str,
         reason: str,
         controls: tuple[Finding, ...] = (),
+        why: str = "",
     ) -> None:
         listing = f"\n\n{_failed_checks(ci)}" if ci and ci.failed else ""
         if controls:
             listing = f"\n\n{printable(evidence(controls))}"
         history = f"\n\nCorrecciones:\n{_history(state)}" if state.history else ""
         job.issue.comment(for_github(f"{state.opened} {text}{listing}{history}"))
-        if ci:
+        if why:
+            pass
+        elif ci:
             why = "la CI no pasa"
         elif controls:
             why = "fallan controles de Fragua"
@@ -774,12 +855,15 @@ class _Texts:
     commit: str
     not_fixed: str
     no_budget: str
+    why: str = ""
+    """Por qué queda para una persona, si no se deduce de lo demás."""
 
 
 _STALE: Final = _Texts(REDO, STALE_NOT_FIXED, STALE_NO_BUDGET)
 _TEXTS: Final = {
     Previous.CI: _Texts(FIX, NOT_FIXED, NO_BUDGET),
     Previous.CONTROLS: _Texts(FIX_CONTROLS, CONTROLS_NOT_FIXED, CONTROLS_NO_BUDGET),
+    Previous.REVIEW: _Texts(FIX_REVIEW, REVIEW_NOT_FIXED, REVIEW_NO_BUDGET, BLOCKS),
 }
 
 

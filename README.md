@@ -163,9 +163,11 @@ fragua run                           # mira GitHub cada minuto; Ctrl+C para dete
 Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progress` y el Coder lo trabaja igual que en `fragua try`, con el mismo límite de gasto. Después:
 
 - **Si la propuesta pasa los tests**, Fragua abre un PR en borrador desde la rama `agent/<número>-<título>`, con el informe y `Closes #<número>`, y espera la CI del repo sobre ese commit:
-  - **Si pasa, o si el repo no tiene CI**, pasa el issue a `needs-human-approval`. Revisalo e integralo vos: Fragua nunca integra.
+  - **Si pasa, o si el repo no tiene CI**, revisa el **Reviewer**: otro modelo, que ve el issue, el cambio y el resultado de los controles y la CI, pero nada de lo que hizo el Coder. Puede leer y buscar en la versión del repo anterior al cambio; no ejecuta ni cambia nada. Publica una review de comentario en el PR, con comentarios en las líneas que señala. Nunca aprueba: la aprobación de un modelo no cuenta.
+    - **Si bloquea**, el Coder corrige lo que señaló en un commit nuevo, con las mismas correcciones que la CI, y la CI y el Reviewer vuelven a revisar.
+    - **Si no bloquea**, pasa el issue a `needs-human-approval`, con los riesgos que marcó, si marcó alguno. Revisalo e integralo vos: Fragua nunca integra. Si el Reviewer no pudo revisar (por ejemplo, sin presupuesto), lo dice en el issue.
   - **Si falla**, la vuelve a correr una vez con un commit vacío, por si es un test inestable. Si esa vez pasa, lo avisa en el issue.
-  - **Si falla de nuevo**, el Coder lee el log de lo que falló y corrige su propuesta en un commit nuevo del PR. Lo intenta hasta 2 veces (`coder.max_pr_retries` en `global_policies.yaml`), dentro del mismo límite de gasto del issue.
+  - **Si falla de nuevo**, el Coder lee el log de lo que falló y corrige su propuesta en un commit nuevo del PR. Entre la CI, los controles y el Reviewer, lo intenta hasta 2 veces (`coder.max_pr_retries` en `global_policies.yaml`), dentro del mismo límite de gasto del issue.
   - **Si no lo logra, se agota el presupuesto o la CI no termina en una hora** (`--ci-timeout`), deja el issue en `needs-human-decision` con los checks que fallaron y la historia de las correcciones.
 - **Si no lo logra**, comenta el informe en el issue y lo pasa a `needs-human-decision`.
 - **En cada commit del PR, Fragua publica sus propios controles** como checks, que podés marcar como obligatorios en la protección de la rama:
