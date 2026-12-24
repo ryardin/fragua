@@ -187,6 +187,7 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
   - **`fragua/new-dependencies`:** lista cada dependencia que el cambio agrega o actualiza y busca sus vulnerabilidades conocidas en [OSV](https://osv.dev). A OSV solo viajan nombres de paquetes y versiones, nunca código. Si no hay vulnerabilidades queda neutro, para que una persona revise que sean las correctas; si las hay, falla y el Coder elige otra versión. Todavía no revisa nombres parecidos a paquetes conocidos, antigüedad, mantenedores ni licencia.
   - **`fragua/codegen`:** si el repo declara código generado (ver abajo), comprueba que coincida con lo que produce su fuente. Si no coincide o el generador falla, el check falla y el Coder lo corrige.
   - **`fragua/coverage`:** qué parte de las líneas de código cambiadas corren los tests. Todavía no se mide en ningún lenguaje: por ahora queda en "no aplica" y lo dice. Cuando se mida, por debajo del 80 % (`controls.min_diff_coverage` en `global_policies.yaml`, o `min_diff_coverage` por repo en `repos.yaml`) va a fallar y el Coder va a agregar los tests que falten.
+  - **`fragua/risk-level`:** el nivel de riesgo del PR, calculado con reglas fijas sobre lo anterior, la CI, el Reviewer y los archivos que toca, sin un modelo de por medio. El check lista cada regla que disparó y, aparte, cada riesgo del Reviewer que lo subió. Los riesgos del Reviewer solo pueden subir el nivel. Nivel 2 significa que necesita tu aprobación. Por ahora todo PR queda en Nivel 2, porque ningún repo cumple todavía los requisitos para operar con menos supervisión. Si algo obligatorio falló, el check falla: el PR queda bloqueado.
 - **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
 
 **Código generado.** Si el repo tiene archivos que salen de un comando (un cliente de una API, código a partir de un esquema), declaralos en `.fragua/codegen.yaml`:
@@ -198,6 +199,15 @@ outputs: ["src/api/**"]    # los archivos que produce
 ```
 
 El Coder no edita esos archivos: cambia su fuente. Al terminar, Fragua corre el comando en un contenedor limpio, suma a la propuesta los archivos generados que cambiaron y vuelve a correr los tests. Solo toma del contenedor los archivos declarados, hasta 1 MB cada uno.
+
+**Zonas sensibles.** Si hay partes del repo que una persona tiene que mirar siempre (pagos, permisos), declaralas en `.fragua/sensitive.yaml`. Un PR que las toque lo dice en `fragua/risk-level`:
+
+```yaml
+schema_version: 1
+paths: ["pagos/**", "src/auth/*.py"]
+```
+
+Fragua lee la lista del repo antes del cambio, así que un PR no puede sacarse de ella. Un cambio a la CI, a la infraestructura (`Dockerfile`, Terraform, `deploy/`) o a `.fragua/` también lo marca.
 
 El commit lo crea GitHub a nombre de tu App, así que queda firmado. Cada propuesta también queda guardada en `~/.fragua/proposals/`, como las de `try`.
 

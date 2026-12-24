@@ -78,6 +78,7 @@ from tests.test_llm import NoPause, ScriptedProvider
 from tests.test_run import REPO, FakeWriter, Setup, config_with, marking
 from tests.test_work import (
     GREEN,
+    HUMAN,
     PULLS,
     Fixes,
     coding,
@@ -426,7 +427,7 @@ def test_with_the_ci_green_the_reviewer_reviews_the_pr(setup: Setup, tmp_path: P
     note = f"{CI_PASSED} {REVIEWED_RISKS.format(risks='1 riesgo')}"
     assert setup.writer.calls[-3:] == [
         "revisión del PR #12 en c0ffee",
-        f"comentario: {OPENED.format(number=12)} {note} {REVIEW}",
+        f"comentario: {OPENED.format(number=12)} {note} {HUMAN} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
     diff, checks = seen[0]
@@ -458,7 +459,7 @@ def test_a_block_is_corrected_by_the_coder(setup: Setup, tmp_path: Path) -> None
     assert f"commit en agent/7-sumar-el-descuento: {FIX_REVIEW.format(number=7)}" in calls
     assert calls.count("revisión del PR #12 en c0ffee") == 1
     assert calls[-2] == (
-        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEWED} {REVIEW}\n\n"
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEWED} {HUMAN} {REVIEW}\n\n"
         "Correcciones:\n1. El Reviewer bloqueó el PR (1 bloqueo). El Coder lo corrigió: "
         "Faltaba el caso de @\u200bbeto"
     )
@@ -487,7 +488,7 @@ def test_if_the_reviewer_fails_the_pr_says_so(setup: Setup, tmp_path: Path) -> N
     found = solution(repo, base, tree, Status.SOLVED, ("app.py",))
     worker = with_review(coding(found, setup.messages), FraguaError("sin modelo"))
     assert setup.taker(config, worker=worker)(marking(7), config.repo(REPO))
-    note = f"{CI_PASSED} {NOT_REVIEWED}"
+    note = f"{CI_PASSED} {NOT_REVIEWED} {HUMAN}"
     assert setup.writer.calls[-2] == f"comentario: {OPENED.format(number=12)} {note} {REVIEW}"
     item = setup.state.item(Key.of(REPO, 7))
     assert item is not None

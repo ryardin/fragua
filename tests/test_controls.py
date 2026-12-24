@@ -13,6 +13,7 @@ from fragua.config.models import Mode
 from fragua.connect import BareRepoFiles
 from fragua.controls import DEPENDENCIES, TEST_DIFF, Finding, Verdict
 from fragua.gitio import git
+from fragua.policy import RISK_LEVEL
 from fragua.proposals import render
 from fragua.stacks import node, python
 from fragua.state.store import Key, WorkState
@@ -35,6 +36,7 @@ from tests.test_app import TOKEN, FakeApi
 from tests.test_run import REPO, FakeWriter, Setup, config_with, marking
 from tests.test_work import (
     GREEN,
+    HUMAN,
     Fixes,
     body_of,
     coding,
@@ -435,12 +437,13 @@ def test_the_controls_are_published_on_each_commit_of_the_pr(setup: Setup, tmp_p
         ("c0ffee", DEPENDENCIES, "success"),
         ("c0ffee2", TEST_DIFF, "neutral"),
         ("c0ffee2", DEPENDENCIES, "success"),
+        ("c0ffee2", RISK_LEVEL, "neutral"),
     ]
     # Un riesgo no frena: el PR queda para que lo revise una persona.
     assert setup.writer.calls[-1] == "in-progress->needs-human-approval"
     assert "## Controles" in setup.writer.bodies[0]
     kinds = [e.data["kind"] for e in setup.sink.events if e.event == "effect_executed"]
-    assert kinds.count("check") == 4
+    assert kinds.count("check") == 5
 
 
 def test_a_failed_control_is_corrected_by_the_coder(setup: Setup, tmp_path: Path) -> None:
@@ -465,10 +468,13 @@ def test_a_failed_control_is_corrected_by_the_coder(setup: Setup, tmp_path: Path
     calls = setup.writer.calls
     assert calls[4] == f"commit en {BRANCH}: {FIX_CONTROLS.format(number=7)}"
     assert calls[-2] == (
-        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}\n\nCorrecciones:\n"
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {HUMAN} {REVIEW}\n\nCorrecciones:\n"
         "1. Falló `fragua/dependencies`. El Coder lo corrigió: Faltaba el caso de @\u200bbeto"
     )
-    assert setup.writer.checks[-1] == ("c0ffee2", DEPENDENCIES, "success")
+    assert setup.writer.checks[-2:] == [
+        ("c0ffee2", DEPENDENCIES, "success"),
+        ("c0ffee2", RISK_LEVEL, "neutral"),
+    ]
     retries = [e.data for e in setup.sink.events if e.event == "pr_retry"]
     assert retries == [{"retry": 1, "previous": "controls"}]
 

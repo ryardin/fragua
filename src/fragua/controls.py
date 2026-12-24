@@ -59,7 +59,8 @@ class Finding:
     details: tuple[str, ...] = ()
 
 
-def _changed(source: Path, base: str, tree: str) -> list[str]:
+def changed_paths(source: Path, base: str, tree: str) -> list[str]:
+    """Los archivos que cambian entre dos árboles o commits."""
     listing = git(source, "diff-tree", "-r", "-z", "--no-renames", "--name-only", base, tree)
     return [path for path in listing.split("\0") if path]
 
@@ -73,7 +74,7 @@ def test_diff(source: Path, base: str, tree: str) -> Finding:
     before, after = BareRepoFiles(source, base), BareRepoFiles(source, tree)
     old_paths, new_paths = before.paths(), after.paths()
     touched: list[str] = []
-    for path in _changed(source, base, tree):
+    for path in changed_paths(source, base, tree):
         if path not in old_paths or not stacks.is_test(path):
             continue
         old, new = _text(before, old_paths, path), _text(after, new_paths, path)
@@ -127,7 +128,7 @@ def dependencies(source: Path, base: str, tree: str) -> Finding:
         if not stacks.PROFILES[stack].pinned(wanted):
             shown = wanted or "sin versión"
             problems.append(f"`{name}` pide `{shown}`: tiene que ser una versión exacta")
-    touched = set(_changed(source, base, tree))
+    touched = set(changed_paths(source, base, tree))
     for stack in sorted({key.split(":", 1)[0] for key in changed}):
         locks = [lock for lock in stacks.PROFILES[stack].lockfiles if lock in paths]
         if locks and not touched.intersection(locks):

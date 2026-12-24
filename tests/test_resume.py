@@ -81,6 +81,7 @@ from tests.test_run import (
 from tests.test_work import (
     GIT,
     GREEN,
+    HUMAN,
     PASSED,
     body_of,
     connected_repo,
@@ -666,7 +667,7 @@ def test_a_pr_left_open_is_resumed_without_opening_another(
     assert setup.writer.calls == [
         "labels",
         "estado del PR #12",
-        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {REVIEW}",
+        f"comentario: {OPENED.format(number=12)} {CI_PASSED} {HUMAN} {REVIEW}",
         "in-progress->needs-human-approval",
     ]
     # Se verifica antes de seguir, aunque la base no haya cambiado.

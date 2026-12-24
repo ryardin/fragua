@@ -39,9 +39,18 @@ from fragua.coder.agent import Previous
 from fragua.coder.agent import Status as Result
 from fragua.coder.tools import tail
 from fragua.coder.verify import Verification
-from fragua.controls import CONCLUSIONS, Finding, describe, evidence, failed, review
+from fragua.controls import CONCLUSIONS, Finding, changed_paths, describe, evidence, failed, review
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import GitError, git, git_bytes
+from fragua.policy import (
+    SENSITIVE,
+    Classification,
+    Evidence,
+    Sensitive,
+    as_finding,
+    classify,
+    sensitive,
+)
 from fragua.proposals import Proposal, printable, render
 from fragua.review import Review, publication, signals
 from fragua.review import evidence as blocking
@@ -182,6 +191,7 @@ BLOCKS: Final = "el Reviewer bloquea el PR"
 FIX_REVIEW: Final = "Corregir lo que bloqueó el Reviewer (#{number})"
 REVIEWED: Final = "El Reviewer no encontró bloqueos."
 REVIEWED_RISKS: Final = "El Reviewer no encontró bloqueos; marcó {risks}: miralos en su revisión."
+LEVEL: Final = "{title} (detalle en el check `fragua/risk-level`)."
 NOT_REVIEWED: Final = (
     "No hubo revisión del Reviewer: no pudo terminar. El motivo quedó donde corre Fragua."
 )
@@ -652,6 +662,14 @@ class Coding:
                 record["review"] = {"error": reviewed}
             case None:
                 pass
+        level = self._classify(job, state, ci, reviewed)
+        note += " " + LEVEL.format(title=level.title)
+        record["risk"] = {
+            "level": level.level.value,
+            "blocked": level.blocked,
+            "gates": [reason.rule for reason in level.gates],
+            "signals": [reason.text for reason in level.signals],
+        }
         fixes = f"\n\nCorrecciones:\n{_history(state)}" if state.history else ""
         issue.comment(for_github(f"{state.opened} {note} {REVIEW}{fixes}"))
         issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
@@ -682,6 +700,30 @@ class Coding:
         body, comments = publication(reviewed, diff, lambda text: quiet_mentions(printable(text)))
         job.issue.review(state.number, state.commit, for_github(body), comments)
         return reviewed
+
+    def _classify(
+        self, job: Job, state: _Pull, ci: CiRun, reviewed: Review | str | None
+    ) -> Classification:
+        """El nivel de riesgo del último commit, publicado como un check más."""
+        files: tuple[str, ...] = ()
+        declared = Sensitive()
+        if state.source is not None:
+            source = state.source
+            files = tuple(changed_paths(source, tree_of(source, state.base), state.tree))
+            # Del repo antes del cambio: la propuesta no puede sacarse de la lista.
+            where = f"{state.base}:{SENSITIVE}"
+            declared = sensitive(git(source, "show", where) if _exists(source, where) else None)
+        remarks = reviewed.remarks if isinstance(reviewed, Review) else None
+        result = classify(Evidence(files, state.findings, ci.result, remarks, declared))
+        item = as_finding(result)
+        job.issue.check(
+            state.commit,
+            item.name,
+            CONCLUSIONS[item.verdict],
+            quiet_mentions(printable(item.title)),
+            for_github(printable(describe(item))),
+        )
+        return result
 
     def _keep(self, job: Job, state: _Pull) -> None:
         job.issue.keep(state.saved().model_dump(mode="json"))
