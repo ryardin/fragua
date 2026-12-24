@@ -300,6 +300,24 @@ class WorkState:
             if expires is None or datetime.fromisoformat(expires) <= now
         ]
 
+    def waiting(self, state: str, now: datetime) -> list[Item]:
+        """Issues en un estado que nadie está trabajando ahora: el más viejo primero."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT items.repo, items.issue, state, version, data, updated_at, expires_at "
+                "FROM items LEFT JOIN leases "
+                "ON leases.repo = items.repo AND leases.issue = items.issue "
+                "WHERE state = ? ORDER BY updated_at, items.repo, items.issue",
+                (state,),
+            ).fetchall()
+        return [
+            Item(
+                Key(repo, issue), state, version, json.loads(data), datetime.fromisoformat(updated)
+            )
+            for repo, issue, state, version, data, updated, expires in rows
+            if expires is None or datetime.fromisoformat(expires) <= now
+        ]
+
     # Checkpoints
 
     def keep(self, lease: Lease, data: Mapping[str, JsonValue], now: datetime) -> None:

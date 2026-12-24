@@ -433,7 +433,7 @@ def test_with_the_ci_green_the_reviewer_reviews_the_pr(setup: Setup, tmp_path: P
     diff, checks = seen[0]
     assert "+y = 2" in diff
     assert checks == "CI del repo: pasó"
-    body = setup.writer.reviews[0][1]
+    body = setup.writer.published[0][1]
     assert "@\u200bana" in body
     item = setup.state.item(Key.of(REPO, 7))
     assert item is not None

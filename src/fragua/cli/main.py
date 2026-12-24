@@ -33,7 +33,7 @@ from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient
 from fragua.app.protection import describe as describe_protection
 from fragua.app.protection import read_protection
-from fragua.app.pulls import PullClient, RepoWriter
+from fragua.app.pulls import PullClient, PullState, RepoWriter
 from fragua.app.tokens import GitHubApp, TokenCache, describe_permissions
 from fragua.budget.entries import JsonlBudgetLedger
 from fragua.budget.guard import BudgetExceeded, BudgetGuard, WarningLog
@@ -104,6 +104,7 @@ from fragua.llm.claude import NAME as ANTHROPIC
 from fragua.llm.compatible import LOCAL
 from fragua.llm.providers import build_providers, check_role, endpoints
 from fragua.llm.router import ModelRouter, route_for
+from fragua.merge import has_news
 from fragua.modes.drill import DrillLog, overdue_notice, run_drill
 from fragua.modes.guard import ConfigModeStore, FileArtifactStore, WriteGuard
 from fragua.modes.kill_switch import ConfigFlag, KillSwitch, LocalOverride
@@ -133,7 +134,7 @@ from fragua.sandbox import (
 )
 from fragua.scaffold import create_config, create_example_dataset
 from fragua.stacks import PROFILES, RUNTIME, Detection, profile
-from fragua.state.store import WorkState
+from fragua.state.store import Item, WorkState
 from fragua.tidy import Tidy, describe
 from fragua.work import Coding, NoBudget, Retry, Solution, tree_of
 from fragua.workspace import open_workspace
@@ -491,29 +492,34 @@ def run_forever(
             )
 
         def taker() -> Taker:
+            coding = Coding(
+                _solver(client, tokens, config_repo, switch, state_dir, instance_id, timeout),
+                _ci_wait(checks, ci_interval, ci_timeout),
+                checks.log,
+                typer.echo,
+                pinned.config.policies.coder.max_pr_retries,
+                _latest(tokens, config_repo),
+                _verifier(config_repo, sink, instance_id, timeout),
+                timedelta(days=pinned.config.policies.checkpoints.max_age_days),
+                pinned.config.policies.checkpoints.max_base_commits,
+                _controls(config_repo),
+                _inspector(client, tokens, config_repo, switch, state_dir, instance_id),
+                lambda job: _issue_cost(ledger, job.repo.name, job.issue.number),
+                _fetcher(tokens),
+            )
             return Taker(
                 state,
                 writer_for,
                 guard(),
-                Coding(
-                    _solver(client, tokens, config_repo, switch, state_dir, instance_id, timeout),
-                    _ci_wait(checks, ci_interval, ci_timeout),
-                    checks.log,
-                    typer.echo,
-                    pinned.config.policies.coder.max_pr_retries,
-                    _latest(tokens, config_repo),
-                    _verifier(config_repo, sink, instance_id, timeout),
-                    timedelta(days=pinned.config.policies.checkpoints.max_age_days),
-                    pinned.config.policies.checkpoints.max_base_commits,
-                    _controls(config_repo),
-                    _inspector(client, tokens, config_repo, switch, state_dir, instance_id),
-                    lambda job: _issue_cost(ledger, job.repo.name, job.issue.number),
-                ),
+                coding,
                 new_run,
                 utc_now,
                 f"{instance_id}-{uuid.uuid4().hex[:8]}",
                 typer.echo,
+                integrator=coding,
             )
+
+        pulls = PullClient(client, tokens)
 
         runner = Runner(
             IssueClient(client, tokens),
@@ -524,6 +530,8 @@ def run_forever(
             typer.echo,
             utc_now,
             lambda item, repo: taker().resume(item, repo),
+            lambda item, repo: _news(pulls, item, repo),
+            lambda item, repo: taker().integrate(item, repo),
         )
         _sweep(state)
         _tidy(
@@ -591,6 +599,41 @@ def _tidy(tidy: Tidy, repos: list[RepoEntry]) -> None:
 
 def _ci_wait(checks: CheckClient, every: int, minutes: int) -> CiWait:
     return CiWait(checks.checks, every=every, timeout=minutes * 60)
+
+
+def _news(pulls: PullClient, item: Item, repo: RepoEntry) -> bool:
+    """Si el PR de un issue que espera aprobación tiene novedades. Solo lee."""
+    number = item.data.get("pull")
+    if not isinstance(number, int):
+        return False
+    details = pulls.details(repo.name, number)
+    reviews = pulls.reviews(repo.name, number) if details.state is PullState.OPEN else []
+    return has_news(details, reviews, repo.allows, item.data.get("approval_seen"))
+
+
+def _fetcher(tokens: TokenCache) -> Callable[[Job, Path, tuple[str, ...]], None]:
+    """Trae a la copia commits del PR, como el que vio quien aprobó, si no los tiene."""
+
+    def fetch(job: Job, source: Path, commits: tuple[str, ...]) -> None:
+        missing = [sha for sha in commits if not _has_commit(source, sha)]
+        if not missing:
+            return
+        env = git_credentials(tokens(job.repo.name))
+        options = ("--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-gc")
+        try:
+            git(source, "fetch", *options, "--", clone_url(job.repo.name), *missing, env=env)
+        except GitError as exc:
+            raise FraguaError(f"no se pudieron traer los commits del PR: {exc}") from exc
+
+    return fetch
+
+
+def _has_commit(source: Path, sha: str) -> bool:
+    try:
+        git(source, "cat-file", "-e", f"{sha}^{{commit}}")
+    except GitError:
+        return False
+    return True
 
 
 def _issue_cost(ledger: JsonlBudgetLedger, repo: str, number: int) -> Decimal:

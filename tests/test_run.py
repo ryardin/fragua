@@ -11,7 +11,16 @@ from typer.testing import CliRunner
 
 from fragua.app.credentials import save as save_credentials
 from fragua.app.issues import IssueClient, Marking
-from fragua.app.pulls import FileChange, LineComment, PullRequest, PullState
+from fragua.app.pulls import (
+    FileChange,
+    LineComment,
+    Merge,
+    Merged,
+    PullDetails,
+    PullRequest,
+    PullReview,
+    PullState,
+)
 from fragua.app.tokens import GitHubApp, TokenCache
 from fragua.cli import main as cli
 from fragua.config.loader import DirectoryTree, FraguaConfig, load_pinned, load_tree
@@ -369,9 +378,17 @@ class FakeWriter:
     fail_on: str = ""
     open: bool = True
     checks: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
-    reviews: list[tuple[str, str, tuple[LineComment, ...]]] = field(
+    published: list[tuple[str, str, tuple[LineComment, ...]]] = field(
         default_factory=list[tuple[str, str, tuple[LineComment, ...]]]
     )
+    """Las reviews que publicó Fragua."""
+    approvals: list[PullReview] = field(default_factory=list[PullReview])
+    """Las reviews de personas que devuelve GitHub."""
+    head: str = ""
+    """La punta del PR; vacía: el último commit que subió Fragua."""
+    merges: list[Merged] = field(default_factory=list[Merged])
+    """Qué responde GitHub a cada intento de integrar; si se acaban, integra."""
+    drafts: bool = True
     pull_comments: list[str] = field(default_factory=list[str])
 
     def ensure_labels(self, repo: str) -> None:
@@ -426,7 +443,24 @@ class FakeWriter:
         self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
     ) -> None:
         self.calls.append(f"revisión del PR #{number} en {sha}")
-        self.reviews.append((sha, body, tuple(comments)))
+        self.published.append((sha, body, tuple(comments)))
+
+    def pull_details(self, repo: str, number: int) -> PullDetails:
+        last = "c0ffee" if self.commits <= 1 else f"c0ffee{self.commits}"
+        return PullDetails(self.pull, self.head or last, self.drafts)
+
+    def reviews(self, repo: str, number: int) -> list[PullReview]:
+        return list(self.approvals)
+
+    def ready(self, repo: str, number: int) -> None:
+        self.drafts = False
+
+    def merge(self, repo: str, number: int, sha: str, title: str) -> Merged:
+        self.calls.append(f"integrar el PR #{number} en {sha}: {title}")
+        return self.merges.pop(0) if self.merges else Merged(Merge.MERGED)
+
+    def delete_branch(self, repo: str, branch: str) -> None:
+        self.calls.append(f"borrar {branch}")
 
 
 @dataclass

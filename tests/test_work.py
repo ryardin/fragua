@@ -286,6 +286,7 @@ def test_a_solved_issue_becomes_a_draft_pr(setup: Setup, tmp_path: Path) -> None
         "check",
         "comment",
         "comment",
+        "pull_request",
         "label",
     ]
     assert setup.writer.checks == [("c0ffee", "fragua/risk-level", "neutral")]
@@ -1089,6 +1090,9 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     api.on("POST", f"{PULLS}/12/reviews", httpx.Response(200, json={}))
     api.on("POST", "/repos/org/tienda/check-runs", httpx.Response(201, json={"id": 1}))
     api.on("POST", f"{ISSUES}/12/comments", httpx.Response(201, json={"id": 2}))
+    pull = {"node_id": "PR_1", "state": "open", "draft": True, "head": {"sha": "commit1"}}
+    api.on("GET", f"{PULLS}/12", httpx.Response(200, json=pull))
+    api.on("POST", "/graphql", httpx.Response(200, json={"data": {}}))
     result = CliRunner().invoke(cli.app, ["run", "--once"])
     assert result.exit_code == 0, f"{result.output}{result.exception}"
     assert "Modelo: anthropic/modelo. Reviewer: anthropic/modelo" in result.output
@@ -1106,6 +1110,9 @@ def test_run_opens_a_draft_pr_for_a_marked_issue(
     )
     assert decision["body"].startswith(TITLE)
     assert "**Costo:** 0.0000 USD en este issue hasta ahora." in decision["body"]
+    ready = json.loads(next(r for r in api.seen if r.url.path == "/graphql").content)
+    assert ready["variables"] == {"id": "PR_1"}
+    assert "markPullRequestReadyForReview" in ready["query"]
     assert calls.count("DELETE /installation/token") == calls.count(
         "POST /app/installations/7/access_tokens"
     )

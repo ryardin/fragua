@@ -21,7 +21,15 @@ from typing import Final, Protocol
 from pydantic import JsonValue
 
 from fragua.app.issues import Marking
-from fragua.app.pulls import FileChange, LineComment, PullRequest, PullState
+from fragua.app.pulls import (
+    FileChange,
+    LineComment,
+    Merged,
+    PullDetails,
+    PullRequest,
+    PullReview,
+    PullState,
+)
 from fragua.config.models import RepoEntry
 from fragua.errors import FraguaError
 from fragua.modes.guard import Effect, EffectKind, Executed, Proposed, WriteGuard
@@ -40,6 +48,8 @@ from fragua.state.store import (
     fenced,
 )
 
+REPO_LOCK: Final = 0
+"""El número de issue del lock de integración de un repo: ningún issue real es el 0."""
 LEASE_TTL: Final = timedelta(minutes=3)
 """Corto: si la corrida termina de golpe, el issue se retoma a los pocos minutos."""
 RENEW_EVERY: Final = LEASE_TTL.total_seconds() / 3
@@ -82,6 +92,16 @@ class GitHubWriter(Protocol):
     def review(
         self, repo: str, number: int, sha: str, body: str, comments: Sequence[LineComment]
     ) -> None: ...
+
+    def pull_details(self, repo: str, number: int) -> PullDetails: ...
+
+    def reviews(self, repo: str, number: int) -> list[PullReview]: ...
+
+    def ready(self, repo: str, number: int) -> None: ...
+
+    def merge(self, repo: str, number: int, sha: str, title: str) -> Merged: ...
+
+    def delete_branch(self, repo: str, branch: str) -> None: ...
 
 
 class NotWriting(FraguaError):
@@ -175,6 +195,33 @@ class GuardedIssue:
     def is_open(self) -> bool:
         return self.writer.issue_open(self.repo, self.number)
 
+    def pull_details(self, number: int) -> PullDetails:
+        return self.writer.pull_details(self.repo, number)
+
+    def reviews(self, number: int) -> list[PullReview]:
+        return self.writer.reviews(self.repo, number)
+
+    def ready(self, number: int) -> None:
+        self._write(
+            EffectKind.PULL_REQUEST,
+            f"#{self.number}: sacar de borrador el PR #{number}",
+            lambda: self.writer.ready(self.repo, number),
+        )
+
+    def merge(self, number: int, sha: str, title: str) -> Merged:
+        return self._write(
+            EffectKind.MERGE,
+            f"#{self.number}: integrar el PR #{number} en {sha[:12]}",
+            lambda: self.writer.merge(self.repo, number, sha, title),
+        )
+
+    def delete_branch(self, branch: str) -> None:
+        self._write(
+            EffectKind.PUSH,
+            f"#{self.number}: borrar la rama `{branch}`",
+            lambda: self.writer.delete_branch(self.repo, branch),
+        )
+
     def keep(self, data: dict[str, JsonValue]) -> None:
         """Guarda el checkpoint: por dónde va el trabajo, para retomarlo si Fragua se detiene."""
         self.state.keep(self.lease, data, self.clock())
@@ -219,6 +266,12 @@ class Worker(Protocol):
 
     def resume(self, job: Job, checkpoint: Checkpoint | None) -> None:
         """Sigue un trabajo que quedó a medias, desde su checkpoint si lo tiene."""
+        ...
+
+
+class Integrator(Protocol):
+    def integrate(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        """Un PR que esperaba aprobación tiene novedades: integrarlo o decir por qué no."""
         ...
 
 
@@ -313,6 +366,7 @@ class Taker:
     owner: str
     notify: Callable[[str], None]
     renew_every: float = RENEW_EVERY
+    integrator: Integrator | None = None
 
     def __call__(self, marking: Marking, repo: RepoEntry) -> bool:
         return self._hold(marking, repo, None)
@@ -321,7 +375,31 @@ class Taker:
         """Retoma un issue que quedó a medias."""
         return self._hold(marking_of(repo.name, item), repo, item)
 
-    def _hold(self, marking: Marking, repo: RepoEntry, unfinished: Item | None) -> bool:
+    def integrate(self, item: Item, repo: RepoEntry) -> bool:
+        """Integra el PR de un issue aprobado. De a uno por repo, aunque haya varias corridas."""
+        if self.integrator is None:
+            return False
+        lock = self.state.acquire(Key.of(repo.name, REPO_LOCK), self.owner, LEASE_TTL, self.clock())
+        if lock is None:
+            self.notify(f"Otra corrida está integrando en {repo.name}: espero.")
+            return False
+        try:
+            # El lock del repo también se renueva: integrar puede esperar una CI larga.
+            with renewing(
+                self.state, lock, self.new_run(repo, item.key.issue), self.clock, self.renew_every
+            ):
+                return self._hold(marking_of(repo.name, item), repo, item, integrating=True)
+        finally:
+            self.state.release(lock)
+
+    def _hold(
+        self,
+        marking: Marking,
+        repo: RepoEntry,
+        unfinished: Item | None,
+        *,
+        integrating: bool = False,
+    ) -> bool:
         key = Key.of(repo.name, marking.number)
         lease = self.state.acquire(key, self.owner, LEASE_TTL, self.clock())
         if lease is None:
@@ -331,6 +409,8 @@ class Taker:
         if unfinished is None:
             run.emit("issue_taken", {"event": marking.event_id, "actor": marking.actor})
             self.notify(f"Tomé {repo.name}#{marking.number}: {marking.title}")
+        elif integrating:
+            run.emit("pull_news", {})
         else:
             run.emit("issue_resumed", {"state": unfinished.state})
             self.notify(f"Retomo {repo.name}#{marking.number}: {marking.title}")
@@ -352,7 +432,11 @@ class Taker:
                 )
                 issue.ensure_labels()
                 job = Job(marking, repo, issue)
-                if unfinished is None:
+                if integrating:
+                    # Lo que haya pasado con el PR (integrado, cerrado) lo decide el integrador:
+                    # el issue puede estar cerrado justamente porque el PR se integró.
+                    pass
+                elif unfinished is None:
                     issue.move(Status.READY_FOR_DEV, Status.IN_PROGRESS)
                     issue.save(Status.IN_PROGRESS, _marking_data(marking))
                     # Un checkpoint de otra vez que se trabajó el issue no sirve para esta.
@@ -366,7 +450,9 @@ class Taker:
                         issue.move(Status.PAUSED, Status.IN_PROGRESS)
                     issue.save(Status.IN_PROGRESS, dict(unfinished.data))
                 try:
-                    if unfinished is None:
+                    if integrating and self.integrator is not None:
+                        self.integrator.integrate(job, self.state.checkpoint(key))
+                    elif unfinished is None:
                         self.worker.work(job)
                     else:
                         self.worker.resume(job, self.state.checkpoint(key))
@@ -425,6 +511,9 @@ class Runner:
     clock: Callable[[], datetime]
     resume: Callable[[Item, RepoEntry], bool] = lambda item, repo: False
     """Retoma un issue que quedó a medias."""
+    news: Callable[[Item, RepoEntry], bool] = lambda item, repo: False
+    """Si el PR de un issue que espera aprobación tiene algo nuevo: integrado, cerrado, aprobado."""
+    integrate: Callable[[Item, RepoEntry], bool] = lambda item, repo: False
     _pending: dict[str, list[Marking]] = field(default_factory=dict[str, list[Marking]])
 
     def tick(self, repos: Sequence[RepoEntry]) -> Marking | None:
@@ -446,6 +535,8 @@ class Runner:
                 )
                 return None
             return marking_of(watched.name, item) if self.resume(item, watched) else None
+        if (done := self._approved(repos)) is not None:
+            return done
         queue: list[tuple[Marking, RepoEntry]] = []
         for repo in repos:
             for marking in self._pending.get(repo.name.lower(), []):
@@ -464,6 +555,23 @@ class Runner:
             self.notify(f"{waiting}, pero Fragua no toma trabajo: {reason}")
             return None
         return marking if self.take(marking, repo) else None
+
+    def _approved(self, repos: Sequence[RepoEntry]) -> Marking | None:
+        """Mira los PRs que esperan aprobación e integra el primero que tenga novedades."""
+        for item in self.state.waiting(Status.NEEDS_HUMAN_APPROVAL, self.clock()):
+            watched = next(
+                (repo for repo in repos if Key.of(repo.name, 0).repo == item.key.repo), None
+            )
+            if watched is None or self.blocked(watched) is not None:
+                continue
+            try:
+                news = self.news(item, watched)
+            except FraguaError as exc:
+                self.notify(f"No pude mirar el PR de {watched.name}#{item.key.issue}: {exc}")
+                continue
+            if news and self.integrate(item, watched):
+                return marking_of(watched.name, item)
+        return None
 
     def _ignore(self, marking: Marking, repo: RepoEntry) -> None:
         if not self.state.first_time(marking.event_id, self.clock()):

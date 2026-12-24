@@ -35,7 +35,7 @@ from pydantic import BaseModel, JsonValue, ValidationError
 
 from fragua import stacks
 from fragua.app.checks import Check, CiResult, CiRun
-from fragua.app.pulls import FileChange, PullState
+from fragua.app.pulls import FileChange, Merge, PullState
 from fragua.coder.agent import Previous
 from fragua.coder.agent import Status as Result
 from fragua.coder.tools import tail
@@ -45,6 +45,7 @@ from fragua.decision import FileStat, Package
 from fragua.decision import render as package
 from fragua.errors import Cancelled, FraguaError
 from fragua.gitio import GitError, git, git_bytes
+from fragua.merge import approval, same_change
 from fragua.policy import (
     SENSITIVE,
     Classification,
@@ -142,7 +143,24 @@ DATA_CHANGE: Final = (
 )
 OPENED: Final = "Fragua abrió el PR #{number} en borrador."
 UPDATED: Final = "Fragua actualizó el PR #{number} con una propuesta nueva."
-REVIEW: Final = "Falta que lo revise una persona."
+REVIEW: Final = "Falta que lo apruebe una persona autorizada; con la aprobación, Fragua lo integra."
+MERGED_OUTSIDE: Final = "El PR #{number} se integró por fuera de Fragua."
+CLOSED_WAITING: Final = (
+    "El PR #{number} se cerró sin integrar. Lo deja para que decida una persona."
+)
+INTEGRATED: Final = "Fragua integró el PR #{number}, aprobado por {user}."
+STALE_APPROVAL: Final = (
+    "La aprobación de {user} era para otro código: el diff del PR cambió desde entonces. "
+    "Para que Fragua lo integre, hace falta aprobarlo de nuevo."
+)
+REFUSED: Final = (
+    "GitHub no dejó integrar el PR #{number}{why}. Lo deja para que decida una persona."
+)
+BASE_MOVING: Final = (
+    "La rama {branch} cambió varias veces mientras Fragua integraba el PR #{number}. "
+    "Lo vuelve a intentar en la próxima vuelta."
+)
+_MERGE_TRIES: Final = 3
 CI_PASSED: Final = "La CI del repo pasó."
 CI_FLAKY: Final = (
     "La CI falló una vez y pasó al repetirla sin cambios: puede haber un test inestable."
@@ -482,6 +500,10 @@ class Coding:
     """El Reviewer: recibe la copia, el commit base, el diff y lo que dijeron controles y CI."""
     spent: Callable[[Job], Decimal | None] = lambda job: None
     """Lo gastado en el issue, para el paquete de decisión."""
+    fetch: Callable[[Job, Path, tuple[str, ...]], None] = lambda job, source, commits: None
+    """Trae a la copia commits del PR que no tenga, como el que vio quien aprobó."""
+    same: Callable[[Path, str, str, str], bool] = same_change
+    """Si dos commits del PR tienen el mismo diff propio respecto de la base."""
 
     def work(self, job: Job) -> None:
         self._start(job, None)
@@ -517,6 +539,113 @@ class Coding:
         self.notify(f"{where}: retomo el PR #{state.number}…")
         if self._catch_up(job, state, source, head):
             self._follow(job, state, rerun=True)
+
+    def integrate(self, job: Job, checkpoint: Checkpoint | None) -> None:
+        """El PR esperaba aprobación y tiene novedades: se integró, se cerró o lo aprobaron."""
+        issue = job.issue
+        where = f"{job.repo.name}#{issue.number}"
+        saved = _load(checkpoint)
+        if saved is None or saved.phase is not Phase.PULL:
+            self.notify(f"{where}: no hay un PR guardado para integrar.")
+            return
+        state = _Pull.of(saved)
+        current = issue.state.item(issue.lease.key)
+        data: dict[str, JsonValue] = dict(current.data) if current is not None else {}
+        try:
+            details = issue.pull_details(state.number)
+            reviews = issue.reviews(state.number) if details.state is PullState.OPEN else []
+        except FraguaError as exc:
+            # Solo leía: el issue sigue esperando y se mira de nuevo en la próxima vuelta.
+            self.notify(f"{where}: no pude leer el PR #{state.number}: {exc}")
+            return
+        match details.state:
+            case PullState.MERGED:
+                issue.comment(MERGED_OUTSIDE.format(number=state.number))
+                issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.DONE)
+                issue.save(Status.DONE, {**data, "reason": "merged_outside"})
+                issue.forget()
+                self.notify(f"{where}: el PR #{state.number} se integró por fuera de Fragua.")
+                return
+            case PullState.CLOSED:
+                issue.comment(CLOSED_WAITING.format(number=state.number))
+                issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.IN_PROGRESS)
+                self._to_person(job, {**data, "reason": "pull_closed"}, "se cerró el PR")
+                return
+            case PullState.OPEN:
+                pass
+        found = approval(reviews, job.repo.allows)
+        if found is None or data.get("approval_seen") == found.review:
+            return
+        self.notify(f"{where}: {found.user} aprobó el PR #{state.number}. Lo integro…")
+        issue.move(Status.NEEDS_HUMAN_APPROVAL, Status.IN_PROGRESS)
+        issue.save(Status.IN_PROGRESS, data)
+        for _ in range(_MERGE_TRIES):
+            source = self._update(job, state)
+            if source is None:
+                return
+            self.fetch(job, source, (found.commit, state.commit))
+            if not self.same(source, state.base, found.commit, state.commit):
+                issue.comment(for_github(STALE_APPROVAL.format(user=found.user)), on=state.number)
+                issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
+                issue.save(Status.NEEDS_HUMAN_APPROVAL, {**data, "approval_seen": found.review})
+                self.notify(f"{where}: la aprobación era para otro código; espera otra.")
+                return
+            # Solo con la rama al día: si la base avanzó mientras tanto, se actualiza de nuevo.
+            if self.latest(job)[1] != state.base:
+                continue
+            issue.ready(state.number)
+            title = f"{state.title} (#{issue.number})"
+            merged = issue.merge(state.number, state.commit, title)
+            match merged.result:
+                case Merge.MERGED:
+                    issue.comment(INTEGRATED.format(number=state.number, user=found.user))
+                    issue.move(Status.IN_PROGRESS, Status.DONE)
+                    record = {**data, "reason": "merged", "approved_by": found.user}
+                    issue.save(Status.DONE, {**record, "commit": state.commit})
+                    issue.forget()
+                    try:
+                        issue.delete_branch(state.branch)
+                    except FraguaError as exc:
+                        self.notify(f"No pude borrar la rama {state.branch}: {exc}")
+                    self.notify(f"{where}: integré el PR #{state.number}.")
+                    return
+                case Merge.MOVED:
+                    # Alguien cambió el PR mientras tanto: hace falta volver a aprobarlo.
+                    issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
+                    issue.save(Status.NEEDS_HUMAN_APPROVAL, data)
+                    self.notify(f"{where}: el PR cambió mientras lo integraba; espera.")
+                    return
+                case Merge.REFUSED:
+                    why = f": {merged.message}" if merged.message else ""
+                    issue.comment(
+                        for_github(REFUSED.format(number=state.number, why=printable(why)))
+                    )
+                    self._to_person(
+                        job, {**data, "reason": "merge_refused"}, "GitHub no dejó integrarlo"
+                    )
+                    return
+        issue.comment(BASE_MOVING.format(branch=state.base_branch, number=state.number))
+        issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
+        issue.save(Status.NEEDS_HUMAN_APPROVAL, data)
+
+    def _update(self, job: Job, state: _Pull) -> Path | None:
+        """El PR sobre la base actual, verificado y con la CI en verde. Devuelve la copia del repo.
+
+        None si no quedó así: siguió el camino de siempre (correcciones, Reviewer, paquete) y ya
+        terminó donde corresponde, con una aprobación que ya no vale para el código nuevo.
+        """
+        source, head = self.latest(job)
+        state.source = source
+        if head == state.base:
+            return source
+        self.notify(f"La rama {state.base_branch} avanzó: actualizo el PR #{state.number}…")
+        if not self._catch_up(job, state, source, head):
+            return None
+        ci, _ = self._wait(job, state, rerun=True)
+        if ci.result in (CiResult.PASSED, CiResult.NONE) and not failed(state.findings):
+            return source
+        self._follow(job, state, rerun=False)
+        return None
 
     def _pull_ended(self, job: Job, state: _Pull) -> bool:
         """El PR se integró o se cerró mientras Fragua estaba detenida: ya no se sigue."""
@@ -697,6 +826,8 @@ class Coding:
         }
         fixes = f"\n\nCorrecciones:\n{_history(state)}" if state.history else ""
         issue.comment(for_github(f"{state.opened} {note} {REVIEW}{fixes}"))
+        # Un borrador no se puede aprobar ni integrar.
+        issue.ready(state.number)
         issue.move(Status.IN_PROGRESS, Status.NEEDS_HUMAN_APPROVAL)
         issue.save(Status.NEEDS_HUMAN_APPROVAL, record)
         self.notify(f"{job.repo.name}#{issue.number}: {note} Queda para que lo revises.")
