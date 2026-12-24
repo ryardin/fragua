@@ -2,7 +2,7 @@
 
 Fábrica de software para descargar y usar con tus propios repos de GitHub: agentes de IA que proponen y ejecutan, con gobierno determinista que decide qué pasa.
 
-**Estado:** versión 0.3. Conectás un repo y Fragua propone cambios probados, aislados de tu máquina y con límites de gasto. Con `fragua try` elegís un issue y el cambio lo aplicás vos. Con `fragua run`, Fragua toma los issues que marcás y abre un PR en borrador con una GitHub App tuya. Nunca integra: eso lo decidís vos.
+**Estado:** versión 0.3. Conectás un repo y Fragua propone cambios probados, aislados de tu máquina y con límites de gasto. Con `fragua try` elegís un issue y el cambio lo aplicás vos. Con `fragua run`, Fragua toma los issues que marcás y abre un PR con una GitHub App tuya. Solo lo integra si lo aprobás vos.
 
 Con Claude Opus 5.5 resolvió los 20 [issues de ejemplo](#probar-qué-tan-bien-resuelve-un-modelo), por unos 0,05 USD cada uno, y en los 20 agregó tests que fallan sin el arreglo. Son chicos, de un solo archivo: en tu repo puede resolver menos y costar más.
 
@@ -176,7 +176,7 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
 - **Si la propuesta pasa los tests**, Fragua abre un PR en borrador desde la rama `agent/<número>-<título>`, con el informe y `Closes #<número>`, y espera la CI del repo sobre ese commit:
   - **Si pasa, o si el repo no tiene CI**, revisa el **Reviewer**: otro modelo, que ve el issue, el cambio y el resultado de los controles y la CI, pero nada de lo que hizo el Coder. Puede leer y buscar en la versión del repo anterior al cambio; no ejecuta ni cambia nada. Publica una review de comentario en el PR, con comentarios en las líneas que señala. Nunca aprueba: la aprobación de un modelo no cuenta.
     - **Si bloquea**, el Coder corrige lo que señaló en un commit nuevo, con las mismas correcciones que la CI, y la CI y el Reviewer vuelven a revisar.
-    - **Si no bloquea**, pasa el issue a `needs-human-approval`, con los riesgos que marcó, si marcó alguno. Revisalo e integralo vos: Fragua nunca integra. Si el Reviewer no pudo revisar (por ejemplo, sin presupuesto), lo dice en el issue.
+    - **Si no bloquea**, pasa el issue a `needs-human-approval`, con los riesgos que marcó, si marcó alguno. Lo saca de borrador para que lo revises. Si lo aprobás en GitHub, Fragua lo integra (ver abajo). Si el Reviewer no pudo revisar (por ejemplo, sin presupuesto), lo dice en el issue.
   - **Si falla**, la vuelve a correr una vez con un commit vacío, por si es un test inestable. Si esa vez pasa, lo avisa en el issue.
   - **Si falla de nuevo**, el Coder lee el log de lo que falló y corrige su propuesta en un commit nuevo del PR. Entre la CI, los controles y el Reviewer, lo intenta hasta 2 veces (`coder.max_pr_retries` en `global_policies.yaml`), dentro del mismo límite de gasto del issue.
   - **Si no lo logra, se agota el presupuesto o la CI no termina en una hora** (`--ci-timeout`), deja el issue en `needs-human-decision` con los checks que fallaron y la historia de las correcciones.
@@ -189,6 +189,12 @@ Marcá un issue con la label `ready-for-dev` y Fragua lo toma: le pone `in-progr
   - **`fragua/coverage`:** qué parte de las líneas de código cambiadas corren los tests. Todavía no se mide en ningún lenguaje: por ahora queda en "no aplica" y lo dice. Cuando se mida, por debajo del 80 % (`controls.min_diff_coverage` en `global_policies.yaml`, o `min_diff_coverage` por repo en `repos.yaml`) va a fallar y el Coder va a agregar los tests que falten.
   - **`fragua/risk-level`:** el nivel de riesgo del PR, calculado con reglas fijas sobre lo anterior, la CI, el Reviewer y los archivos que toca, sin un modelo de por medio. El check lista cada regla que disparó y, aparte, cada riesgo del Reviewer que lo subió. Los riesgos del Reviewer solo pueden subir el nivel. Nivel 2 significa que necesita tu aprobación. Por ahora todo PR queda en Nivel 2, porque ningún repo cumple todavía los requisitos para operar con menos supervisión. Si algo obligatorio falló, el check falla: el PR queda bloqueado.
 - **Paquete de decisión:** al terminar, Fragua deja en el PR un comentario con lo que necesitás para aprobarlo o rechazarlo: el nivel, qué issue resuelve, qué archivos cambia (con las líneas agregadas y quitadas), las reglas que exigen una persona y, aparte, las señales que subieron el nivel, qué dijeron los controles, la CI y el Reviewer, cómo se deshace después de integrarlo y cuánto se gastó en el issue, sumando todas sus corridas.
+- **Integración:** mientras `fragua run` está abierto, mira los PRs que esperan tu aprobación.
+  - **Cuenta la aprobación de quienes están en `allowed_users`.** Si alguien de esa lista pidió cambios, no integra aunque otro haya aprobado.
+  - **La aprobación vale para el código que viste.** Fragua compara el diff propio del PR en el commit que aprobaste con el de ahora (`git patch-id`). Si la rama solo se actualizó con la principal, la aprobación sigue valiendo. Si cambió el código, Fragua lo dice en el PR y espera que lo apruebes de nuevo.
+  - **Integra de a un PR por repo.** Si la rama principal avanzó, primero pone el PR al día, lo verifica y espera la CI sobre ese commit. Si algo falla, el Coder lo corrige como siempre y hace falta aprobar de nuevo. Integra con squash: un commit por issue en la rama principal. GitHub solo lo integra si el PR sigue en el commit que Fragua verificó.
+  - **Al terminar** borra la rama del PR y pasa el issue a `done`. Si GitHub no deja integrar (por ejemplo, el repo no admite squash), lo dice y deja el issue a una persona.
+  - **Si integrás o cerrás el PR vos**, Fragua lo nota: integrado, el issue pasa a `done`; cerrado sin integrar, queda para una persona.
 - **Si el cambio toca migraciones, archivos `.sql` o datos de prueba**, no abre PR: la propuesta queda en tu máquina (`fragua proposals`) y el issue pasa a `needs-human-decision`.
 
 **Código generado.** Si el repo tiene archivos que salen de un comando (un cliente de una API, código a partir de un esquema), declaralos en `.fragua/codegen.yaml`:

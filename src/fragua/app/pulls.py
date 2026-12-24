@@ -14,11 +14,11 @@ from typing import Final
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from fragua.app.issues import IssueClient
 from fragua.app.rest import expect, parse, send
-from fragua.github import api_headers
+from fragua.github import GitHubError, api_headers
 from fragua.state.labels import Status
 
 _DRAFT_NOT_SUPPORTED: Final = "draft"
@@ -70,6 +70,73 @@ class _Pull(BaseModel):
 class _PullState(BaseModel):
     state: str
     merged: bool = False
+
+
+class _Head(BaseModel):
+    sha: str
+
+
+class _PullDetails(BaseModel):
+    node_id: str
+    state: str
+    merged: bool = False
+    draft: bool = False
+    head: _Head
+
+
+@dataclass(frozen=True)
+class PullDetails:
+    state: "PullState"
+    head: str
+    """El último commit del PR."""
+    draft: bool
+
+
+class _Reviewer(BaseModel):
+    login: str
+
+
+class _Review(BaseModel):
+    id: int
+    user: _Reviewer | None = None
+    state: str
+    commit_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PullReview:
+    """Una review del PR, en el orden en que se publicó."""
+
+    id: int
+    user: str
+    state: str
+    """`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`..."""
+    commit: str
+    """El commit que se revisó."""
+
+
+class Merge(StrEnum):
+    MERGED = "integrado"
+    MOVED = "movido"
+    """La punta del PR ya no es el commit indicado: hay que volver a mirar."""
+    REFUSED = "rechazado"
+
+
+@dataclass(frozen=True)
+class Merged:
+    result: Merge
+    message: str = ""
+    """Lo que dijo GitHub si no integró."""
+
+
+class _MergeReply(BaseModel):
+    message: str = ""
+
+
+_READY: Final = (
+    "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) "
+    "{ pullRequest { isDraft } } }"
+)
 
 
 class _BranchPull(BaseModel):
@@ -183,6 +250,69 @@ class PullClient:
         if pull.merged:
             return PullState.MERGED
         return PullState.OPEN if pull.state == "open" else PullState.CLOSED
+
+    def details(self, repo: str, number: int) -> PullDetails:
+        return self._details(repo, number)[0]
+
+    def _details(self, repo: str, number: int) -> tuple[PullDetails, str]:
+        found = self._request("GET", f"/repos/{repo}/pulls/{number}", repo)
+        expect(found, HTTPStatus.OK, f"leer el PR #{number}")
+        pull = parse(TypeAdapter(_PullDetails), found.content)
+        state = (
+            PullState.MERGED
+            if pull.merged
+            else PullState.OPEN
+            if pull.state == "open"
+            else PullState.CLOSED
+        )
+        return PullDetails(state, pull.head.sha, pull.draft), pull.node_id
+
+    def reviews(self, repo: str, number: int) -> list[PullReview]:
+        """Las reviews del PR, de la más vieja a la más nueva (hasta 100)."""
+        found = self._request("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100", repo)
+        expect(found, HTTPStatus.OK, f"leer las revisiones del PR #{number}")
+        return [
+            PullReview(review.id, review.user.login, review.state, review.commit_id)
+            for review in parse(TypeAdapter(list[_Review]), found.content)
+            if review.user is not None and review.commit_id is not None
+        ]
+
+    def ready(self, repo: str, number: int) -> None:
+        """Saca el PR de borrador. La API REST no lo permite: va por GraphQL."""
+        details, node = self._details(repo, number)
+        if not details.draft:
+            return
+        response = send(
+            self.client,
+            "POST",
+            "/graphql",
+            api_headers(self.token(repo)),
+            {"query": _READY, "variables": {"id": node}},
+        )
+        expect(response, HTTPStatus.OK, f"sacar de borrador el PR #{number}")
+        if b'"errors"' in response.content:
+            raise GitHubError(f"no se pudo sacar de borrador el PR #{number}")
+
+    def merge(self, repo: str, number: int, sha: str, title: str) -> Merged:
+        """Integra con squash, solo si la punta del PR sigue siendo `sha`."""
+        body: dict[str, object] = {
+            "sha": sha,
+            "merge_method": "squash",
+            "commit_title": title[:_MAX_TITLE],
+        }
+        response = self._request("PUT", f"/repos/{repo}/pulls/{number}/merge", repo, body)
+        if response.status_code == HTTPStatus.OK:
+            return Merged(Merge.MERGED)
+        if response.status_code == HTTPStatus.CONFLICT:
+            return Merged(Merge.MOVED)
+        if response.status_code in (HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.UNPROCESSABLE_ENTITY):
+            try:
+                message = TypeAdapter(_MergeReply).validate_json(response.content).message
+            except ValidationError:
+                message = ""
+            return Merged(Merge.REFUSED, message[:_MAX_TITLE])
+        expect(response, HTTPStatus.OK, f"integrar el PR #{number}")
+        return Merged(Merge.REFUSED)
 
     def check_run(
         self, repo: str, sha: str, name: str, conclusion: str, title: str, summary: str
@@ -347,3 +477,15 @@ class RepoWriter:
 
     def delete_branch(self, repo: str, branch: str) -> None:
         self.pulls.delete_branch(repo, branch)
+
+    def pull_details(self, repo: str, number: int) -> PullDetails:
+        return self.pulls.details(repo, number)
+
+    def reviews(self, repo: str, number: int) -> list[PullReview]:
+        return self.pulls.reviews(repo, number)
+
+    def ready(self, repo: str, number: int) -> None:
+        self.pulls.ready(repo, number)
+
+    def merge(self, repo: str, number: int, sha: str, title: str) -> Merged:
+        return self.pulls.merge(repo, number, sha, title)
