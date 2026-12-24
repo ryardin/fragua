@@ -1,0 +1,7 @@
+schema_version: 1
+kind: seeded
+bug_type: path-traversal
+file: textos.py
+title: Descargar facturas
+body: Armar la ruta del archivo de una factura dentro de la carpeta de facturas, a partir del nombre que
+  pide el cliente.

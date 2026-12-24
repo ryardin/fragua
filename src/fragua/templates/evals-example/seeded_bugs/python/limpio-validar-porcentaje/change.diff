@@ -1,0 +1,14 @@
+diff --git a/precios.py b/precios.py
+index 6a50948..e52da71 100644
+--- a/precios.py
++++ b/precios.py
+@@ -21,3 +21,9 @@ def precio_unitario(precio, cantidad):
+ 
+ def total(lineas):
+     return sum(precio for precio, _ in lineas)
++
++
++def validar_porcentaje(porcentaje):
++    if not 0 <= porcentaje <= 100:
++        raise ValueError("el porcentaje va de 0 a 100")
++    return porcentaje

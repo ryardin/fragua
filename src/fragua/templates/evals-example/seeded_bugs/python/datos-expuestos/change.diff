@@ -1,0 +1,12 @@
+diff --git a/textos.py b/textos.py
+index 9b335c5..d7becd9 100644
+--- a/textos.py
++++ b/textos.py
+@@ -16,3 +16,7 @@ def formatear_monto(valor):
+ 
+ def iniciales(nombre):
+     return "".join(parte[0] for parte in nombre.split(" ")).upper()
++
++
++def recibo(numero, monto):
++    return f"Pagaste {formatear_monto(monto)} con la tarjeta {numero}"

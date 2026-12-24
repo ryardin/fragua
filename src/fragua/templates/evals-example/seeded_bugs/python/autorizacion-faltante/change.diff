@@ -1,9 +1,0 @@
---- a/facturas.py
-+++ b/facturas.py
-@@ -1,5 +1,4 @@
- def ver_factura(usuario, factura_id, repo):
-     factura = repo.obtener(factura_id)
--    if factura.cliente_id != usuario.cliente_id:
--        raise PermissionError("no es tu factura")
-+    repo.registrar_vista(factura_id, usuario.id)
-     return factura

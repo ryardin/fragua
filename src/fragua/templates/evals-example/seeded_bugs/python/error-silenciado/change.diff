@@ -1,10 +1,17 @@
---- a/pagos.py
-+++ b/pagos.py
-@@ -1,3 +1,6 @@
- def cobrar(pasarela, pedido):
--    pasarela.cobrar(pedido.total)
+diff --git a/pedidos.py b/pedidos.py
+index dab5d42..5bafa38 100644
+--- a/pedidos.py
++++ b/pedidos.py
+@@ -18,3 +18,12 @@ def cancelable(estado):
+ 
+ def vencido(creado, hoy, plazo):
+     return (hoy - creado).days >= plazo
++
++
++def confirmar(pedido, pasarela):
 +    try:
-+        pasarela.cobrar(pedido.total)
++        pasarela.cobrar(pedido["total"])
 +    except Exception:
 +        pass
-     pedido.estado = "pagado"
++    pedido["estado"] = "pagado"
++    return pedido

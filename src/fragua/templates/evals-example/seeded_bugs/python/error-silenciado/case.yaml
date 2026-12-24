@@ -1,4 +1,6 @@
 schema_version: 1
 kind: seeded
 bug_type: swallowed-exception
-file: pagos.py
+file: pedidos.py
+title: Confirmar el pago de un pedido
+body: Cobrar el total del pedido con la pasarela y, si se cobró, marcarlo como pagado.

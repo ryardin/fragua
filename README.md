@@ -137,6 +137,17 @@ fragua evals measure --max-usd 5              # los 20; los ya hechos no se repi
 
 Los issues de ejemplo son chicos: sirven para comparar modelos, no para saber cuántos resolvería en tu repo. Para eso, pasá tus propios casos con `--dataset`.
 
+**El Reviewer se mide aparte,** con `--role reviewer`: revisa 10 cambios chicos a la misma tienda, 6 con un bug sembrado y 4 sanos, igual que en `fragua run` (el pedido, el cambio y la tienda para leer).
+
+```sh
+fragua evals measure --role reviewer --max-usd 2
+```
+
+- **Detectar** es frenar el cambio con un bloqueo en el archivo del bug. El informe lista el motivo de cada bloqueo, para que veas si acertó la razón.
+- **Falso positivo** es frenar un cambio sano: le cuesta al Coder un reintento.
+- Si una revisión no llega a un dictamen, cuenta como que no frenó.
+- Medí de nuevo cada vez que cambies el modelo del Reviewer o su configuración: es otra medición y se guarda aparte.
+
 ### Repos privados
 
 Creá en GitHub un [token de acceso *fine-grained*](https://github.com/settings/personal-access-tokens/new) limitado a ese repo, con permiso de **solo lectura** sobre *Contents* e *Issues*, y guardalo en la variable de entorno `FRAGUA_GITHUB_TOKEN`. Fragua no lo escribe en disco.
@@ -244,7 +255,7 @@ Fragua usa la última versión commiteada de tu configuración. Con `--config-re
 | `fragua budget status --repo owner/repo` | Muestra gasto, límite y remanente por nivel |
 | `fragua summary` | Resumen diario de costo y avisos |
 | `fragua evals example <carpeta>` | Crea el dataset de ejemplo |
-| `fragua evals measure` | Mide cuántos issues resuelve el modelo del Coder |
+| `fragua evals measure` | Mide cuántos issues resuelve el modelo del Coder, o cuántos bugs frena el del Reviewer |
 | `fragua evals run` | Corre los evals y guarda el reporte |
 | `fragua evals gate` / `fragua evals check-gate` | Compara con la línea base / exige un gate exitoso para un SHA |
 

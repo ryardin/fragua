@@ -1,0 +1,4 @@
+schema_version: 1
+kind: clean
+title: Nombres con mayúscula inicial
+body: Mostrar cada palabra del nombre del cliente con la primera letra en mayúscula.

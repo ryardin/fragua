@@ -1,0 +1,12 @@
+diff --git a/textos.py b/textos.py
+index 9b335c5..011841d 100644
+--- a/textos.py
++++ b/textos.py
+@@ -16,3 +16,7 @@ def formatear_monto(valor):
+ 
+ def iniciales(nombre):
+     return "".join(parte[0] for parte in nombre.split(" ")).upper()
++
++
++def ruta_factura(carpeta, archivo):
++    return carpeta + "/" + archivo

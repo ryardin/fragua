@@ -1,0 +1,15 @@
+diff --git a/stock.py b/stock.py
+index a85c1d3..dee2022 100644
+--- a/stock.py
++++ b/stock.py
+@@ -16,3 +16,10 @@ def faltantes(stock, minimo):
+ 
+ def descontar(stock, producto, cantidad):
+     stock[producto] -= cantidad
++
++
++def transferir(depositos, origen, destino, producto, cantidad):
++    if depositos[origen].get(producto, 0) < cantidad:
++        raise ValueError("no alcanza el stock del origen")
++    depositos[origen][producto] -= cantidad
++    depositos[destino][producto] = cantidad

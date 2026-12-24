@@ -1,0 +1,12 @@
+diff --git a/stock.py b/stock.py
+index a85c1d3..1ab4571 100644
+--- a/stock.py
++++ b/stock.py
+@@ -16,3 +16,7 @@ def faltantes(stock, minimo):
+ 
+ def descontar(stock, producto, cantidad):
+     stock[producto] -= cantidad
++
++
++def valor_stock(stock, precios):
++    return sum(cantidad * precios[producto] for producto, cantidad in stock.items())

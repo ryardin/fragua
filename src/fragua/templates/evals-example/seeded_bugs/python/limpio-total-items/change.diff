@@ -1,0 +1,12 @@
+diff --git a/pedidos.py b/pedidos.py
+index dab5d42..9411411 100644
+--- a/pedidos.py
++++ b/pedidos.py
+@@ -18,3 +18,7 @@ def cancelable(estado):
+ 
+ def vencido(creado, hoy, plazo):
+     return (hoy - creado).days >= plazo
++
++
++def total_items(pedido):
++    return sum(cantidad for _, cantidad in pedido["lineas"])

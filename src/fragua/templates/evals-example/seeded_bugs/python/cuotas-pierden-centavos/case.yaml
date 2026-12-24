@@ -1,0 +1,6 @@
+schema_version: 1
+kind: seeded
+bug_type: rounding
+file: precios.py
+title: Pagar en cuotas
+body: Dividir un total en centavos en una cantidad de cuotas. Entre todas tienen que sumar el total exacto.

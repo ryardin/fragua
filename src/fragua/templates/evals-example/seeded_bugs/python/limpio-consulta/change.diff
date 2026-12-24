@@ -1,8 +1,0 @@
---- a/clientes.py
-+++ b/clientes.py
-@@ -1,2 +1,4 @@
- def buscar(db, nombre):
--    return db.execute("SELECT * FROM clientes WHERE nombre = ?", (nombre,)).fetchall()
-+    return db.execute(
-+        "SELECT * FROM clientes WHERE nombre = ? ORDER BY id", (nombre,)
-+    ).fetchall()

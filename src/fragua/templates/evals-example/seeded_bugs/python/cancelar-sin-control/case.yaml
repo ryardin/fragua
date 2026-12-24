@@ -1,0 +1,6 @@
+schema_version: 1
+kind: seeded
+bug_type: missing-validation
+file: pedidos.py
+title: Cancelar pedidos
+body: Agregar una función para cancelar un pedido. Solo se pueden cancelar los pedidos pendientes.

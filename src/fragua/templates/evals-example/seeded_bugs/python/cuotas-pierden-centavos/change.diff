@@ -1,0 +1,13 @@
+diff --git a/precios.py b/precios.py
+index 6a50948..2781e95 100644
+--- a/precios.py
++++ b/precios.py
+@@ -21,3 +21,8 @@ def precio_unitario(precio, cantidad):
+ 
+ def total(lineas):
+     return sum(precio for precio, _ in lineas)
++
++
++def cuotas(total, cantidad):
++    """Valor de cada cuota, en centavos; entre todas suman el total."""
++    return [total // cantidad] * cantidad

@@ -8,7 +8,7 @@ import math
 import shlex
 import tempfile
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from importlib import resources
@@ -127,13 +127,16 @@ class MeasureBudget:
         self.spent += entry.cost_usd
 
 
-def with_measured_repos(config: FraguaConfig, cases: Sequence[GoldenCase]) -> FraguaConfig:
-    """El gasto se imputa a un repo: agrega en memoria los que no están conectados."""
+def with_measured_repos(config: FraguaConfig, repos: Iterable[tuple[str, str]]) -> FraguaConfig:
+    """El gasto se imputa a un repo: agrega en memoria los que no están conectados.
+
+    `repos` son pares de repo y perfil.
+    """
     known = {repo.name.lower() for repo in config.repos.repos}
     missing = {
-        case.spec.repo.lower(): RepoEntry(name=case.spec.repo, stack=case.spec.stack)
-        for case in cases
-        if case.spec.repo.lower() not in known
+        name.lower(): RepoEntry(name=name, stack=stack)
+        for name, stack in repos
+        if name.lower() not in known
     }
     repos = config.repos.model_copy(update={"repos": (*config.repos.repos, *missing.values())})
     return replace(config, repos=repos)
@@ -148,23 +151,31 @@ def _code(folder: Traversable) -> bytes:
     )
 
 
-def fingerprint(config: FraguaConfig, dataset_version: str) -> str:
+Role = Literal["coder", "reviewer"]
+
+
+def fingerprint(config: FraguaConfig, dataset_version: str, role: Role = "coder") -> str:
     """Identifica lo que se mide. Si algo de esto cambia, es otra medición y no se mezclan."""
-    route = config.routing.roles["coder"]
+    route = config.routing.roles[role]
     provider = config.routing.models[route.model].provider
     endpoint = config.routing.providers.get(provider)
+    policy = config.policies.coder if role == "coder" else config.policies.reviewer
     digest = hashlib.sha256()
     for part in (
         dataset_version,
         provider,
         endpoint.model_dump_json() if endpoint else "",
         route.model_dump_json(),
-        config.policies.coder.model_dump_json(),
+        policy.model_dump_json(),
         str(config.policies.budget.issue.limit_usd),
     ):
         digest.update(part.encode() + b"\0")
     for name in ("coder", "llm"):
         digest.update(_code(resources.files("fragua").joinpath(name)))
+    if role == "reviewer":
+        # Lo que cambia al Reviewer: su rol, su prompt y su forma de dictaminar.
+        digest.update(role.encode() + b"\0")
+        digest.update(resources.files("fragua").joinpath("review.py").read_bytes())
     return digest.hexdigest()[:12]
 
 
